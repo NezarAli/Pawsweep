@@ -1762,6 +1762,52 @@ EOF
     [[ "$output" != *"/241.2"* ]]
 }
 
+@test "jetbrains_legacy_plugin_dirs lists pre-2020 plugin folders no installed IDE names" {
+    run env HOME="$BATS_TEST_TMPDIR/home" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" \
+        MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/bin/clean.sh"
+_JETBRAINS_SYSTEM_APP_ROOT="$HOME/SystemApplications"
+support="$HOME/Library/Application Support"
+for d in GoLand2017.3 GoLand2019.1 IdeaIC2017.2 PyCharmCE2019.3 Rider2018.1 GoLand2019.2 PhpStorm2019.3 GoLand2020.1 Unity2019.4 MyTool2018.1 JetBrains/GoLand2025.2 elsewhere/WebStorm2017.2; do
+    mkdir -p "$support/$d/plugin/lib"
+done
+ln -s "$support/elsewhere/WebStorm2017.2" "$support/WebStorm2017.2"
+# An old GoLand naming its folder in Info.plist, and a PhpStorm naming it in
+# product-info.json in other case, which APFS treats as the same folder.
+old="$HOME/Applications/GoLand 2019.2.app/Contents"
+mkdir -p "$old/bin"
+: > "$old/bin/idea.properties"
+old_plist='<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>JVMOptions</key><dict><key>Properties</key><dict><key>idea.paths.selector</key><string>GoLand2019.2</string></dict></dict></dict></plist>'
+printf '%s\n' "$old_plist" > "$old/Info.plist"
+mkdir -p "$HOME/SystemApplications/PhpStorm.app/Contents/Resources"
+printf '{"dataDirectoryName":"phpstorm2019.3"}\n' > "$HOME/SystemApplications/PhpStorm.app/Contents/Resources/product-info.json"
+
+echo "LISTED $(jetbrains_legacy_plugin_dirs "$support" | tr '\n' ' ')"
+
+printf 'not a plist' > "$old/Info.plist"
+rc=0
+out=$(jetbrains_legacy_plugin_dirs "$support") || rc=$?
+echo "UNKNOWN rc=$rc out=[$out]"
+
+printf '%s\n' "$old_plist" > "$old/Info.plist"
+run_with_timeout() {
+    shift
+    [[ "$1" != /usr/libexec/PlistBuddy ]] || return 130
+    "$@"
+}
+rc=0
+out=$(jetbrains_legacy_plugin_dirs "$support") || rc=$?
+echo "SIGNAL rc=$rc out=[$out]"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"LISTED GoLand2017.3 GoLand2019.1 IdeaIC2017.2 PyCharmCE2019.3 Rider2018.1 "$'\n'* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"UNKNOWN rc=1 out=[]"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SIGNAL rc=130 out=[]"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_dev_ai_agents keeps newest version and removes older ones by mtime" {
     local claude_root="$HOME/.local/share/claude/versions"
     local cursor_root="$HOME/.local/share/cursor-agent/versions"
@@ -2646,6 +2692,81 @@ EOF
     done
 }
 
+@test "simctl resolution waits out a cold xcodebuild start" {
+    # `xcrun --find` runs `xcodebuild -find` when its lookup cache misses, and
+    # the first-launch check is xcodebuild itself. A cold start took 12.1s on an
+    # Intel Mac, so the old 2s and 5s bounds left every simulator step unknown.
+    local tmp_bin developer_dir call_log
+    tmp_bin="$HOME/cold-xcode-bin"
+    developer_dir="$HOME/Applications/Xcode.app/Contents/Developer"
+    call_log="$HOME/cold-xcode-simctl.log"
+    mkdir -p "$tmp_bin" "$developer_dir/usr/bin"
+    rm -f "$call_log"
+
+    cat > "$developer_dir/usr/bin/xcodebuild" << 'XEOF'
+#!/bin/bash
+[[ "$*" == "-checkFirstLaunchStatus" ]] || exit 2
+exit 0
+XEOF
+    cat > "$tmp_bin/xcrun" << 'XEOF'
+#!/bin/bash
+[[ "$*" == "--find simctl" ]] && exit 0
+printf '%s\n' "$*" >> "$SIMCTL_CALL_LOG"
+[[ "$*" == "simctl list devices booted -j" ]] && printf '{"devices":{}}\n'
+exit 0
+XEOF
+    cat > "$tmp_bin/xcode-select" << XEOF
+#!/bin/bash
+printf '%s\n' "$developer_dir"
+XEOF
+    chmod +x "$developer_dir/usr/bin/xcodebuild" "$tmp_bin/xcrun" "$tmp_bin/xcode-select"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PATH="$tmp_bin:$PATH" \
+        DRY_RUN=true SIMCTL_CALL_LOG="$call_log" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+unset DEVELOPER_DIR
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+check_android_ndk() { :; }
+clean_xcode_documentation_cache() { :; }
+clean_xcode_system_coresimulator_caches() { :; }
+clean_xcode_xctest_devices() { :; }
+clean_xcode_device_support() { :; }
+safe_clean() { :; }
+note_activity() { :; }
+debug_log() { :; }
+# Each call that can start xcodebuild needs the 12.1s of a cold start, so a
+# shorter bound times out.
+run_with_timeout() {
+    local duration="$1"
+    shift
+    case "$*" in
+        *" xcrun --find simctl" | *"/xcodebuild -checkFirstLaunchStatus")
+            if ((${duration%%.*} * 10 < 121)); then
+                return 124
+            fi
+            ;;
+    esac
+    "$@"
+}
+
+state=0
+_coresimulator_booted_device_state || state=$?
+echo "booted_state=$state resolution=$_MOLE_SIMCTL_RESOLUTION_STATUS"
+_MOLE_SIMCTL_RESOLUTION_STATUS=""
+mobile_rc=0
+clean_dev_mobile || mobile_rc=$?
+echo "mobile_rc=$mobile_rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"booted_state=1 resolution=ready"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"mobile_rc=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"simctl could not be resolved"* ]] || { echo "$output"; return 1; }
+    grep -q '^simctl list devices booted -j$' "$call_log" || { echo "$output"; return 1; }
+    grep -q '^simctl list devices unavailable$' "$call_log" || { echo "$output"; return 1; }
+}
+
 @test "clean_dev_mobile uses the sole Xcode Beta candidate when CLT is selected (#1261)" {
     local tmp_bin candidate developer_dir
     tmp_bin="$HOME/simctl-single-bin"
@@ -3042,7 +3163,7 @@ EOF
 }
 
 @test "clean_dev_mobile deletes unavailable devices through a size timeout and stops on a signal" {
-    # Sizing only feeds the freed total (bugs reference, section 15): a timeout
+    # Sizing only feeds the freed total (weekly-audit shell-and-test-pitfalls.md, section 15): a timeout
     # still reaches simctl delete with a partial total, a signal stops first.
     local udid="ABCDEF01-2345-6789-ABCD-EF0123456789"
     local size_status case_home

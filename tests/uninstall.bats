@@ -5990,13 +5990,18 @@ INNER
     rm -f "$apps_cache"
 }
 
-@test "uninstall main sets MOLE_UNINSTALL_WITH_DATA only with --with-data" {
+@test "uninstall main takes the data selection from its flags, never the environment" {
     run_uninstall_main_with_data_probe --with-data
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"with_data=1 delete_mode=trash"* ]] || return 1
 
-    # An inherited environment value never preselects data on its own.
+    # An inherited environment value never changes the selection: the default
+    # is the app's own identifier data, and --keep-data starts with none.
     run_uninstall_main_with_data_probe
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"with_data=own delete_mode=trash"* ]] || return 1
+
+    run_uninstall_main_with_data_probe --keep-data
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"with_data=0 delete_mode=trash"* ]] || return 1
 
@@ -6507,6 +6512,67 @@ EOF
     [[ "$output" == *"|Foo|"* ]] || return 1
     [[ "$output" == *"|Bar|"* ]] || return 1
     [[ "$output" != *"Foo Bar"* ]] || return 1
+}
+
+@test "match_apps_by_name takes the app whose name holds the joined words before matching each word" {
+    # zsh cannot pass "T3 Code (Beta)" unquoted, so `mo uninstall T3 Code`
+    # arrives as two words; "Code" alone also matched Xcode and CrommaCode.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+selected_apps=()
+apps_data=(
+	"1000|/Applications/T3 Code (Beta).app|T3 Code (Beta)|com.t3tools.t3code|584.3 MB|1000000|570572"
+	"1001|/Applications/Xcode.app|Xcode|com.apple.dt.Xcode|5.32 GB|1000001|5195312"
+	"1002|/Applications/CrommaCode.app|CrommaCode|ai.cromma.bees|132.6 MB|1000002|129492"
+)
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name "T3" "Code"
+echo "count=${#selected_apps[@]}"
+printf 'sel=%s\n' "${selected_apps[@]}"
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"count=1"* ]] || return 1
+    [[ "$output" == *"|T3 Code (Beta)|"* ]] || return 1
+    [[ "$output" != *"|Xcode|"* ]] || return 1
+    [[ "$output" != *"|CrommaCode|"* ]] || return 1
+}
+
+@test "match_apps_by_name selects nothing for blank words" {
+    # A blank word is a substring of every name: `mo uninstall ""` put every
+    # installed app into one confirmation, and " " every name with a space.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+apps_data=(
+	"1000|/Applications/T3 Code (Beta).app|T3 Code (Beta)|com.t3tools.t3code|584.3 MB|1000000|570572"
+	"1001|/Applications/Xcode.app|Xcode|com.apple.dt.Xcode|5.32 GB|1000001|5195312"
+)
+selected_apps=()
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name ""
+echo "empty=${#selected_apps[@]}"
+match_apps_by_name " "
+echo "space=${#selected_apps[@]}"
+match_apps_by_name "" ""
+echo "two_empty=${#selected_apps[@]}"
+match_apps_by_name "" "Xcode"
+echo "with_name=${#selected_apps[@]}"
+printf 'sel=%s\n' "${selected_apps[@]}"
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"empty=0"* ]] || return 1
+    [[ "$output" == *"space=0"* ]] || return 1
+    [[ "$output" == *"two_empty=0"* ]] || return 1
+    [[ "$output" == *"with_name=1"* ]] || return 1
+    [[ "$output" == *"|Xcode|"* ]] || return 1
+    [[ "$output" != *"|T3 Code (Beta)|"* ]] || return 1
 }
 
 @test "batch uninstall reports an inconclusive Homebrew scan before any removal (#1579, #1580)" {

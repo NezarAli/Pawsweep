@@ -518,6 +518,47 @@ PY
     [ "$status" -eq 0 ]
 }
 
+@test "mole_path_identity assigns the same identity it prints for aliases and missing paths" {
+    run /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+dir=$(mktemp -d "$HOME/identity.XXXXXX")
+file="$dir/file"
+touch "$file"
+ln "$file" "$dir/hard"
+ln -s "$file" "$dir/link"
+ln -s "$dir/missing" "$dir/dangling"
+id=$(mole_path_identity "$file")
+[[ "$id" == inode:* ]] || exit 1
+for path in "$file" "$dir/hard" "$dir/link"; do
+    actual=""
+    mole_path_identity "$path" actual
+    [[ "$actual" == "$id" ]] || exit 1
+done
+for path in "$dir/dangling" "$dir/" "$dir/"$'missing\nname' "$dir/absent"; do
+    actual=""
+    mole_path_identity "$path" actual
+    [[ "$actual" == "$(mole_path_identity "$path")" ]] || exit 1
+done
+[[ "$actual" == "path:$dir/absent" ]] || exit 1
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "the cache scope can be read in the caller without changing the ownership decision" {
+    run /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+dir="$HOME/Library/Containers/com.example.app/Data"
+scope=""
+_mole_user_cache_scope "$dir/Library/Caches/image" scope
+[[ "$scope" == 'com.example.app|container' ]] || exit 1
+[[ "$(_mole_user_cache_scope "$dir/Library/Caches/image")" == "$scope" ]] || exit 1
+if _mole_user_cache_scope "$dir/tmp/image" scope; then exit 1; fi
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "mole_ascii_lowercase matches LC_ALL=C tr byte for byte" {
     run /bin/bash --noprofile --norc << 'EOF'
 source "$PROJECT_ROOT/lib/core/common.sh"
@@ -715,13 +756,24 @@ EOF
     [ "${color_lines[0]}" = $'\033[0;31m1.00GB\033[0m' ]
     [ "${color_lines[1]}" = $'\033[0;33m5.0MB\033[0m' ]
     [ "${color_lines[2]}" = $'\033[0;32m180KB\033[0m' ]
-    [ "${color_lines[3]}" = $'\033[0;38;5;244m0B\033[0m' ] || return 1
+    [ "${color_lines[3]}" = $'\033[0;2m0B\033[0m' ] || return 1
     # A lower-bound total keeps its unit's color.
     [ "${color_lines[4]}" = $'\033[0;31m3.27GB+\033[0m' ]
 }
 
 @test "muted text avoids theme-defined ANSI bright black" {
 	run grep -R -I -nF '0;90m' \
+        "$PROJECT_ROOT/lib" \
+        "$PROJECT_ROOT/bin" \
+        "$PROJECT_ROOT/mole" \
+        "$PROJECT_ROOT/cmd/analyze"
+
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+}
+
+@test "muted text uses ANSI faint instead of a fixed 256-color gray" {
+	run grep -R -I -nF '38;5;244' \
         "$PROJECT_ROOT/lib" \
         "$PROJECT_ROOT/bin" \
         "$PROJECT_ROOT/mole" \

@@ -312,6 +312,7 @@ EOF
     local test_home="$HOME/google-vendor-home"
     mkdir -p \
         "$test_home/Library/Caches/Google/Chrome/Default/Cache" \
+        "$test_home/Library/Caches/com.ardia.browser/org.sparkle-project.Sparkle" \
         "$test_home/Library/Caches/ordinary-app/junk"
 
     run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
@@ -339,6 +340,7 @@ EOF
 
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" != *"User app cache|$test_home/Library/Caches/Google"* ]] || return 1
+    [[ "$output" != *"User app cache|$test_home/Library/Caches/com.ardia.browser"* ]] || return 1
     [[ "$output" == *"User app cache|$test_home/Library/Caches/ordinary-app"* ]] || return 1
     rm -rf "$test_home"
 }
@@ -587,6 +589,43 @@ printf 'CLEAN_RC=%s GIP=%s CCT=%s ORD=%s\n' \
 EOF
 
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    rm -rf "$test_home"
+}
+
+@test "clean_user_essentials keeps Coursier's JDK and sbt dependency cache (#2233)" {
+    # cs setup installs a JDK under Coursier/arc and points JAVA_HOME at it,
+    # and sbt 1.3+ resolves dependencies into Coursier/v1. Drive the real
+    # safe_clean_guarded path so should_protect_path decides the batch.
+    local test_home="$HOME/coursier-home"
+    local caches="$test_home/Library/Caches"
+    local java="$caches/Coursier/arc/https/github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%252B9/OpenJDK21U-jdk_aarch64_mac_hotspot_21.0.13_9.tar.gz/jdk-21.0.13+9/Contents/Home/bin/java"
+    local jar="$caches/Coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.16/scala-library-2.13.16.jar"
+    mkdir -p "${java%/*}" "${jar%/*}" "$caches/ordinary-app"
+    printf 'java\n' > "$java"
+    printf 'jar\n' > "$jar"
+    printf 'junk\n' > "$caches/ordinary-app/junk"
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" \
+        MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+clean_rc=0
+clean_user_essentials || clean_rc=$?
+printf 'CLEAN_RC=%s\n' "$clean_rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    # The ordinary cache is the positive control: the sweep really ran.
+    [ ! -e "$caches/ordinary-app" ] || { echo "$output"; return 1; }
+    [ -f "$java" ] || { echo "$output"; return 1; }
+    [ -f "$jar" ] || { echo "$output"; return 1; }
     rm -rf "$test_home"
 }
 
@@ -2433,6 +2472,124 @@ EOF
     [[ "$output" != *"Toolbox"* ]] || return 1
 }
 
+@test "jetbrains_unused_cache_dirs lists the cache folders no installed IDE names" {
+    run env HOME="$HOME/jetbrains-unused" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+plutil_status=0
+run_with_timeout() {
+    shift
+    [[ $plutil_status -eq 0 || "$1" != /usr/bin/plutil ]] || return "$plutil_status"
+    "$@"
+}
+_JETBRAINS_SYSTEM_APP_ROOT="$HOME/SystemApplications"
+ide() {
+    mkdir -p "$1/Contents/Resources"
+    printf '{"name":"IDE","dataDirectoryName":"%s"}\n' "$2" > "$1/Contents/Resources/product-info.json"
+}
+caches="$HOME/Library/Caches/JetBrains"
+mkdir -p "$caches"/{GoLand2020.3,GoLand2025.2,PhpStorm2021.1,IntelliJIdea2021.2,IntelliJIdea2025.2,PyCharm2025.1,WebStorm2025.2,Toolbox} \
+    "$HOME/elsewhere/RubyMine2025.1"
+ln -s "$HOME/elsewhere/RubyMine2025.1" "$caches/RubyMine2025.1"
+: > "$caches/CLion2025.1"
+# ~/Applications (Toolbox 2), one folder deep in /Applications, a name in
+# other case, Toolbox 1.x's per-build folder, and an unversioned name.
+ide "$HOME/Applications/GoLand.app" GoLand2025.2
+ide "$HOME/SystemApplications/JetBrains/PyCharm.app" PyCharm2025.1
+ide "$HOME/SystemApplications/WebStorm.app" webstorm2025.2
+ide "$HOME/Library/Application Support/JetBrains/Toolbox/apps/IDEA-U/ch-0/252.1/IntelliJ IDEA.app" IntelliJIdea2025.2
+ide "$HOME/SystemApplications/Fleet.app" Fleet
+echo "== unused"
+jetbrains_unused_cache_dirs "$caches"
+echo "== interrupted"
+plutil_status=130
+rc=0
+jetbrains_unused_cache_dirs "$caches" || rc=$?
+echo "rc=$rc"
+plutil_status=0
+echo "== unreadable"
+printf '{' > "$HOME/SystemApplications/WebStorm.app/Contents/Resources/product-info.json"
+rc=0
+jetbrains_unused_cache_dirs "$caches" || rc=$?
+echo "rc=$rc"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == $'== unused\nGoLand2020.3\nIntelliJIdea2021.2\nPhpStorm2021.1\n== interrupted\nrc=130\n== unreadable\nrc=1' ]] || { echo "$output"; return 1; }
+}
+
+@test "large files names the JetBrains caches and old plugin folders no installed IDE uses in one row each" {
+    run env HOME="$HOME/large-review-jetbrains" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+docker() { return 1; }
+defaults() { return 1; }
+run_with_timeout() {
+    shift
+    "$@"
+}
+_JETBRAINS_SYSTEM_APP_ROOT="$HOME/SystemApplications"
+caches="$HOME/Library/Caches/JetBrains"
+info="$HOME/Applications/GoLand.app/Contents/Resources/product-info.json"
+mkdir -p "$caches"/{GoLand2020.3,IntelliJIdea2021.2,PhpStorm2021.1,GoLand2025.2} "${info%/*}"
+# Plugin folders of IDEs from 2019 and earlier get the same kind of row, and
+# stay on disk.
+support="$HOME/Library/Application Support"
+mkdir -p "$support"/{GoLand2018.3,IdeaIC2017.2,PyCharm2019.1}/plugin
+printf '{"dataDirectoryName":"GoLand2025.2"}\n' > "$info"
+# 400,000 KB a folder: the unused ones pass the 1 GB review threshold only
+# together, and the folder GoLand uses would push two of them past it.
+du_status=0
+du() {
+    [[ $du_status -eq 0 ]] || return "$du_status"
+    printf '400000\t%s\n' "${2:-/tmp}"
+}
+echo "== three"
+check_large_file_candidates
+echo "== unknown"
+printf '{' > "$info"
+check_large_file_candidates
+printf '{"dataDirectoryName":"GoLand2025.2"}\n' > "$info"
+echo "== interrupted"
+du_status=130
+rc=0
+check_large_file_candidates || rc=$?
+echo "rc=$rc"
+du_status=0
+rmdir "$caches/PhpStorm2021.1"
+echo "== two"
+check_large_file_candidates
+for d in GoLand2018.3 IdeaIC2017.2 PyCharm2019.1; do
+    [[ -d "$support/$d/plugin" ]] || echo "REMOVED $d"
+done
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local block row
+    block=$(printf '%s\n' "$output" | sed -n '/^== three$/,/^== unknown$/p')
+    row=$(printf '%s\n' "$block" | grep 'Unused JetBrains caches') || { echo "$output"; return 1; }
+    [[ "$row" =~ "Unused JetBrains caches · "[^$'\n']*"1.23GB" ]] || { echo "$output"; return 1; }
+    [[ "$row" == *"GoLand2020.3, IntelliJIdea2021.2 and PhpStorm2021.1"* ]] || { echo "$output"; return 1; }
+    [[ "$row" == *"~/Library/Caches/JetBrains"* ]] || { echo "$output"; return 1; }
+    [[ "$block" != *"GoLand2025.2"* ]] || { echo "$output"; return 1; }
+    row=$(printf '%s\n' "$block" | grep 'Old JetBrains plugins') || { echo "$output"; return 1; }
+    [[ "$row" == *"GoLand2018.3, IdeaIC2017.2 and PyCharm2019.1"* ]] || { echo "$output"; return 1; }
+    [[ "$row" == *"~/Library/Application Support"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"REMOVED"* ]] || { echo "$output"; return 1; }
+    block=$(printf '%s\n' "$output" | sed -n '/^== unknown$/,/^== interrupted$/p')
+    [[ "$block" != *"Unused JetBrains caches"* ]] || { echo "$output"; return 1; }
+    [[ "$block" != *"Old JetBrains plugins"* ]] || { echo "$output"; return 1; }
+    block=$(printf '%s\n' "$output" | sed -n '/^== interrupted$/,/^== two$/p')
+    [[ "$block" == *"rc=130"* && "$block" != *"Unused JetBrains caches"* ]] || { echo "$output"; return 1; }
+    block=$(printf '%s\n' "$output" | sed -n '/^== two$/,$p')
+    [[ "$block" != *"Unused JetBrains caches"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_group_container_caches skips Apple Notes group container" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -2616,7 +2773,7 @@ EOF
 }
 
 @test "clean_finder_metadata respects protection flag" {
-    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PROTECT_FINDER_METADATA=true /bin/bash --noprofile --norc << 'EOF'
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PROTECT_DS_STORE=true /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/user.sh"
@@ -2957,6 +3114,64 @@ EOF
     [[ "$output" != *"SAFE_CLEAN:OneDrive cache"* ]]
 }
 
+@test "clean_cloud_storage previews only Baidu Netdisk's idle sandboxed code caches" {
+    local fixture_home="$HOME/baidu-home"
+    local support="$fixture_home/Library/Containers/com.baidu.netdisk/Data/Library/Application Support/baidunetdisk"
+    local code="$support/Code Cache"
+    mkdir -p "$code/js" "$code/wasm" "$support/Local Storage" "$support/IndexedDB" "$support/Downloads"
+    touch "$code/js/entry" "$code/wasm/entry"
+    local fixture_state
+    for fixture_state in 1 0 2 helper no_fda linked remove; do
+        run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" MOLE_DRY_RUN=1 \
+            code="$code" fixture_state="$fixture_state" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+has_full_disk_access() { [[ "$fixture_state" != no_fda ]]; }
+pgrep() {
+    case "$*" in
+        "-f /BaiduNetdisk"*) [[ "$fixture_state" == helper ]] && return 0 ;;
+    esac
+    case "$*" in
+        *BaiduNetdisk*) case "$fixture_state" in 0 | 1 | 2) return "$fixture_state" ;; esac ;;
+    esac
+    return 1
+}
+get_path_size_kb() { printf '8\n'; }
+register_dry_run_cleanup_target() { printf 'PREVIEW=%s\n' "$1"; }
+append_dry_run_cleanup_target() { :; }
+if [[ "$fixture_state" == linked ]]; then
+    mv "$code" "$HOME/external-code"
+    ln -s "$HOME/external-code" "$code"
+fi
+clean_cloud_storage
+test -f "$code/js/entry" || exit 1
+if [[ "$fixture_state" == remove ]]; then
+    DRY_RUN=false
+    export MOLE_DRY_RUN=0
+    rm "$code" # SAFE: remove the fixture-owned link before restoring the test cache directory
+    mv "$HOME/external-code" "$code"
+    touch "${code%/*}/Downloads/keep" "${code%/*}/IndexedDB/keep" "${code%/*}/Local Storage/keep"
+    clean_cloud_storage
+    test ! -e "$code/js" && test ! -e "$code/wasm" || exit 1
+    test -f "${code%/*}/Downloads/keep" &&
+        test -f "${code%/*}/IndexedDB/keep" &&
+        test -f "${code%/*}/Local Storage/keep"
+fi
+EOF
+
+        [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+        if [[ "$fixture_state" == 1 ]]; then
+            [[ "$output" == *"PREVIEW=$code/js"* ]] || { echo "$output"; return 1; }
+            [[ "$output" == *"PREVIEW=$code/wasm"* ]] || return 1
+            [[ "$output" != *"PREVIEW=$support/Local Storage"* &&
+               "$output" != *"PREVIEW=$support/IndexedDB"* &&
+               "$output" != *"PREVIEW=$support/Downloads"* ]] || return 1
+        else
+            [[ "$output" != *"PREVIEW=$code/"* ]] || return 1
+        fi
+    done
+}
+
 @test "clean_browsers keeps all Chrome AI model stores when whitelisted" {
     local chrome_support="$HOME/Library/Application Support/Google/Chrome"
     mkdir -p "$chrome_support/OptGuideOnDeviceModel/2026"
@@ -3031,6 +3246,40 @@ EOF
     [[ "$output" != *"Brave Service Worker ScriptCache"* ]] || return 1
 
     rm -rf "$HOME/Library"
+}
+
+@test "Ardia cleanup keeps offline data, updater state and linked profiles (#2125)" {
+    run env HOME="$HOME/ardia-test" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/bin/clean.sh"
+cache="$HOME/Library/Caches/com.ardia.browser"
+support="$HOME/Library/Application Support/com.ardia.browser/Chromium"
+http="$cache/Chromium/Profile p-12/Cache"
+gpu="$support/Default/GPUCache"
+offline="$support/Default/Service Worker/CacheStorage"
+updater="$cache/org.sparkle-project.Sparkle"
+mkdir -p "$http" "$gpu" "$offline" "$updater" "$HOME/other/GPUCache"
+ln -s "$HOME/other" "$support/Profile linked"
+for dir in "$http" "$gpu" "$offline" "$updater" "$HOME/other/GPUCache"; do
+    printf payload > "$dir/entry"
+done
+pgrep() { return "$owner_state"; }
+DRY_RUN=false
+for owner_state in 0 2; do
+    _clean_ardia_browser_caches
+    [[ -f "$http/entry" && -f "$gpu/entry" ]] || exit 1
+done
+owner_state=1
+DRY_RUN=true
+_clean_ardia_browser_caches
+[[ -f "$http/entry" && -f "$gpu/entry" ]] || exit 1
+DRY_RUN=false
+_clean_ardia_browser_caches
+[[ ! -e "$http/entry" && ! -e "$gpu/entry" ]] || exit 1
+[[ -f "$offline/entry" && -f "$updater/entry" && -f "$HOME/other/GPUCache/entry" ]]
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
 @test "clean_browsers covers Arc User Data layout" {
@@ -5373,4 +5622,59 @@ EOF
             fi
         done
     done
+}
+
+@test "pnpm review includes distinct owner-resolved store roots and older generations" {
+    mkdir -p "$HOME/Library/pnpm/store/v10" "$HOME/custom pnpm/store/v11" "$HOME/custom pnpm/store/v10"
+    ln -s "$HOME/custom pnpm" "$HOME/pnpm-alias"
+    run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'BASH'
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+_MOLE_PNPM_STORE_PATHS=("$HOME/custom pnpm/store/v11" "$HOME/pnpm-alias/store/v10")
+_mole_pnpm_review_paths
+BASH
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 2 ]
+    [ "${lines[0]}" = "$HOME/Library/pnpm/store" ]
+    [ "${lines[1]}" = "$HOME/custom pnpm/store" ]
+}
+
+@test "clean_user_essentials skips typescript cache and env-relocated CARGO_HOME / RUSTUP_HOME" {
+    mkdir -p \
+        "$HOME/Library/Caches/typescript/5.8" \
+        "$HOME/Library/Caches/cargo-home/bin" \
+        "$HOME/Library/Caches/rustup-home/toolchains" \
+        "$HOME/Library/Caches/ordinary-cache"
+    printf 'ts\n' > "$HOME/Library/Caches/typescript/5.8/a"
+    printf 'bin\n' > "$HOME/Library/Caches/cargo-home/bin/cargo"
+    printf 'tc\n' > "$HOME/Library/Caches/rustup-home/toolchains/stable"
+    printf 'ok\n' > "$HOME/Library/Caches/ordinary-cache/tmp"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        CARGO_HOME="$HOME/Library/Caches/cargo-home" \
+        RUSTUP_HOME="$HOME/Library/Caches/rustup-home" \
+        /bin/bash --noprofile --norc << 'BASH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+_clean_user_log_directory() { :; }
+clean_trash() { :; }
+_clean_recent_items() { :; }
+_clean_mail_downloads() { :; }
+safe_clean_guarded() {
+    shift
+    while [[ $# -gt 1 ]]; do
+        printf 'TARGET=%s\n' "$1"
+        shift
+    done
+}
+clean_user_essentials
+BASH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"TARGET=$HOME/Library/Caches/ordinary-cache"* ]] || return 1
+    [[ "$output" != *"typescript"* ]] || return 1
+    [[ "$output" != *"cargo-home"* ]] || return 1
+    [[ "$output" != *"rustup-home"* ]] || return 1
 }

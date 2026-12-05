@@ -896,6 +896,50 @@ EOF
         { echo "the unparsed line was not logged"; echo "$output"; return 1; }
 }
 
+@test "time_machine_volume_fs_type reads the type from the volume's own mount table entry" {
+    # BSD df -T selects types instead of printing them, so the Time Machine
+    # sweep read every volume's type as empty and never skipped a share.
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/system.sh"
+
+TABLE='/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk5s2 on /Volumes/Backup (hfs, local, nodev, nosuid, journaled, noowners)
+/dev/disk6s1 on /Volumes/Backup 2 (apfs, local, nodev, nosuid, journaled)
+//me@nas/share on /Volumes/share (smbfs, nodev, nosuid, mounted by me)
+//me@nas/trap on /Volumes/trap (hfs, local) (smbfs, nodev, nosuid, mounted by me)
+nas:/export on /Volumes/export (nfs, asynchronous)'
+TABLE_RC=0
+_mole_mount_table() { printf '%s\n' "$TABLE"; return "$TABLE_RC"; }
+type_of() {
+    local rc=0 fs_type=""
+    fs_type=$(time_machine_volume_fs_type "$2") || rc=$?
+    echo "$1=$fs_type:$rc"
+}
+type_of backup /Volumes/Backup
+type_of backup2 "/Volumes/Backup 2"
+type_of share /Volumes/share
+type_of trap "/Volumes/trap (hfs, local)"
+type_of trapprefix /Volumes/trap
+type_of export /Volumes/export
+type_of missing /Volumes/Gone
+TABLE_RC=1
+type_of unreadable /Volumes/Backup
+TABLE_RC=124
+type_of timeout /Volumes/Backup
+TABLE_RC=130
+type_of signal /Volumes/Backup
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local expected
+    for expected in backup=hfs:0 backup2=apfs:0 share=smbfs:0 trap=smbfs:0 trapprefix=unknown:0 \
+        export=nfs:0 missing=unknown:0 unreadable=unknown:0 timeout=:124 signal=:130; do
+        [[ "$output" == *"$expected"* ]] || { echo "missing $expected"; echo "$output"; return 1; }
+    done
+}
+
 @test "clean_local_snapshots runs no tmutil while a network share is mounted" {
     run /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1329,6 +1373,55 @@ EOF
     [[ "$output" == *"BREW=143 RC=143 CANCEL=143 RESTORED=yes STAMPED=no AUTOREMOVE=0"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"BREW=1 RC=0 CANCEL=0 RESTORED=yes STAMPED=no AUTOREMOVE=1"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"BREW=124 RC=0 CANCEL=0 RESTORED=yes STAMPED=no AUTOREMOVE=1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_homebrew gives brew cleanup 120s that Ctrl-C can cut short, in the preview and the real run" {
+    # The preview took 55.6s cold on an Intel Mac with 122 formulae, so the old
+    # 20s package budget stopped every run and none finished. A timeout binary
+    # would also keep Ctrl-C from brew for that long (#2121), so both calls go
+    # through the interruptible wrapper, and the preview's 130 cancels the run.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_CURRENT_COMMAND=clean \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/brew.sh"
+
+TRACE="$HOME/brew-budget.trace"
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+note_activity() { :; }
+snapshot_homebrew_active_links() { :; }
+restore_homebrew_active_links() { :; }
+run_with_timeout() {
+    local duration="$1"
+    shift
+    if [[ "$1 $2" == "brew cleanup" ]]; then
+        printf 'budget=%s bin=%s args=%s\n' "$duration" "${MO_TIMEOUT_BIN-unset}" "$*" >> "$TRACE"
+        return "$BREW_RC"
+    fi
+    "$@"
+}
+brew() { return 0; }
+
+MO_TIMEOUT_BIN=/usr/bin/timeout
+for DRY_RUN in true false; do
+    for BREW_RC in 0 130; do
+        rm -f "$HOME/.cache/mole/brew_last_cleanup"
+        : > "$TRACE"
+        MOLE_CLEAN_CANCEL_STATUS=0
+        rc=0
+        clean_homebrew > /dev/null 2>&1 || rc=$?
+        printf 'DRY=%s BREW=%s RC=%s CANCEL=%s %s\n' "$DRY_RUN" "$BREW_RC" "$rc" \
+            "$MOLE_CLEAN_CANCEL_STATUS" "$(cat "$TRACE")"
+    done
+done
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    printf "%s\n" "$output" | grep -Fxq "DRY=true BREW=0 RC=0 CANCEL=0 budget=120 bin= args=brew cleanup --prune=30 --dry-run" || { echo "$output"; return 1; }
+    printf "%s\n" "$output" | grep -Fxq "DRY=true BREW=130 RC=130 CANCEL=130 budget=120 bin= args=brew cleanup --prune=30 --dry-run" || { echo "$output"; return 1; }
+    printf "%s\n" "$output" | grep -Fxq "DRY=false BREW=0 RC=0 CANCEL=0 budget=120 bin= args=brew cleanup --prune=30" || { echo "$output"; return 1; }
+    printf "%s\n" "$output" | grep -Fxq "DRY=false BREW=130 RC=130 CANCEL=130 budget=120 bin= args=brew cleanup --prune=30" || { echo "$output"; return 1; }
 }
 
 @test "clean_homebrew prevents cleanup from implicitly autoremoving formulae" {
@@ -3231,4 +3324,28 @@ EOF2
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" == "rc=1 bound=" ]] || { echo "$output"; return 1; }
     [[ -f "$HOME/swap-target/access.log" ]]
+}
+
+@test "idleassetsd locator skips Darwin cache siblings and still finds the temp directory" {
+    run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'BASH'
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/system.sh"
+root="$HOME/darwin-folders"
+target="$root/zz/owner/T/com.apple.idleassetsd"
+sibling="$root/zz/owner/C"
+mkdir -p "$target" "$sibling/T/com.apple.idleassetsd"
+chmod 000 "$sibling"
+trap 'chmod 700 "$sibling"' EXIT
+sudo() {
+    [[ "$1" == -n ]] && shift
+    [[ "$1" == find ]] || return 1
+    shift
+    /usr/bin/find "$@"
+}
+run_with_timeout() { shift; "$@"; }
+result="$HOME/idleasset-results"
+_materialize_idleassetsd_temp_dirs "$result" 3 "$root" || exit 1
+[[ "$(tr '\0' '\n' < "$result")" == "$target" ]] || exit 1
+BASH
+    [ "$status" -eq 0 ]
 }

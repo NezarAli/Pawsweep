@@ -1531,6 +1531,9 @@ EOF
         should_protect_path '$HOME/Library/Caches/Cypress/13.6.0/Cypress.app' || exit 1
         should_protect_path '$HOME/.cache/puppeteer' || exit 1
         should_protect_path '$HOME/.cache/puppeteer/chrome-headless-shell/mac_arm-156.0.8078.47/chrome-headless-shell' || exit 1
+        should_protect_path '$HOME/Library/Caches/Coursier' || exit 1
+        should_protect_path '$HOME/Library/Caches/Coursier/arc/https/github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%252B9/OpenJDK21U-jdk_aarch64_mac_hotspot_21.0.13_9.tar.gz/jdk-21.0.13+9/Contents/Home/bin/java' || exit 1
+        should_protect_path '$HOME/Library/Caches/Coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.16/scala-library-2.13.16.jar' || exit 1
         should_protect_path '$HOME/Library/Caches/com.apple.homed/state'
         should_protect_path '$HOME/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite'
         should_protect_path '$HOME/Library/Preferences/com.paceap.eden.iLokLicenseManager.plist'
@@ -1539,6 +1542,36 @@ EOF
         should_protect_data 'com.native-instruments.NativeAccess'
         ! should_protect_path '$HOME/Library/Application Support/Example/Cache/item'
     "
+    [ "$status" -eq 0 ]
+}
+
+@test "should_protect_path keeps Playwright MCP profiles but lets their cache leaves go" {
+    run /bin/bash -c "
+        source '$PROJECT_ROOT/lib/core/common.sh'
+        mcp='$HOME/Library/Caches/ms-playwright-mcp'
+        should_protect_path \"\$mcp\" || exit 1
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4\" || exit 2
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Cookies\" || exit 3
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Local Storage/leveldb/000003.log\" || exit 4
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Cache\" || exit 5
+        should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/x/Default/Cache/data\" || exit 6
+        should_protect_path '$HOME/Library/Caches/ms-playwright-go/1.52.0/node' || exit 7
+        should_protect_path '$HOME/Library/Caches/ms-playwright/chromium-1248' || exit 8
+        ! should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Cache/Cache_Data\" || exit 9
+        ! should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/Code Cache/js\" || exit 10
+        ! should_protect_path \"\$mcp/mcp-chrome-1a2b3c4/Default/GPUCache/data_0\" || exit 11
+    "
+    [ "$status" -eq 0 ]
+}
+
+@test "default whitelist keeps Playwright browsers without hiding Playwright MCP caches" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+WHITELIST_PATTERNS=("${DEFAULT_WHITELIST_PATTERNS[@]}")
+is_path_whitelisted "$HOME/Library/Caches/ms-playwright/chromium-1248" || exit 1
+! is_path_whitelisted "$HOME/Library/Caches/ms-playwright-mcp/mcp-chrome-1a2b3c4/Default/Cache/Cache_Data" || exit 2
+EOF
     [ "$status" -eq 0 ]
 }
 
@@ -4394,6 +4427,200 @@ for grep_bin in /usr/bin/grep /opt/homebrew/opt/grep/libexec/gnubin/grep; do
     ! printf '%s\n' 'comXfoo-bar App (x)+[y]{1}^$|?*\z' | LC_ALL=C "$grep_bin" -qE -- "^${escaped}\$" 2> /dev/null ||
         { echo "$grep_bin treated . as a wildcard"; exit 1; }
 done
+EOF
+
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+}
+
+@test "path protection property matrix rejects case, slash, dot, and credential mutations" {
+    # validate_path_for_deletion admits temp roots before its protection
+    # checks, so the HOME targets prove nothing from a checkout under them.
+    case "$HOME" in
+        /tmp/* | /private/tmp/* | /var/tmp/* | /private/var/tmp/* | /var/folders/* | /private/var/folders/*)
+            skip "HOME is under a temp root that validate_path_for_deletion admits"
+            ;;
+    esac
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+
+# Every protected target must be refused by validate_path_for_deletion across
+# APFS case-folding, redundant slashes, dot segments, and trailing slashes.
+targets=(
+    "$HOME/.claude/skills/my-skill"
+    "$HOME/.claude/plans/plan.md"
+    "$HOME/.claude/tasks/t1"
+    "$HOME/.claude/plugins/p1"
+    "$HOME/.claude/projects/proj1"
+    "$HOME/.codex/sessions/s1"
+    "$HOME/.codex/auth.json"
+    "$HOME/.codex/history.jsonl"
+    "$HOME/.codex/archived_sessions/s2"
+    "$HOME/.ssh/id_ed25519"
+    "$HOME/.gnupg/secring.gpg"
+    "$HOME/.aws/credentials"
+    "$HOME/.yarn/berry/cache/pkg.zip"
+    "$HOME/.jupyter/runtime/kernel.json"
+    "$HOME/.prometheus/data/wal"
+    "$HOME/.config"
+    "$HOME/.local/share"
+    "$HOME/Library/Keychains/login.keychain-db"
+    "$HOME/Library/Application Support/Codex/state.db"
+    "/Applications/Finder.app"
+    "/Applications/Safari.app"
+    "/Library/Keychains/System.keychain"
+    "/System/Library/CoreServices"
+)
+
+to_upper() {
+    LC_ALL=C tr '[:lower:]' '[:upper:]' <<< "$1"
+}
+
+to_mixed() {
+    printf '%s' "$1" | awk '{
+        out = ""
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            out = out ((i % 2 == 0) ? toupper(c) : tolower(c))
+        }
+        print out
+    }'
+}
+
+for target in "${targets[@]}"; do
+    upper=$(to_upper "$target")
+    mixed=$(to_mixed "$target")
+    doubled="${target//\////}"
+    dotted="${target//\//\/.\/}"
+    trailing="${target}/"
+
+    for variant in "$target" "$upper" "$mixed" "$doubled" "$dotted" "$trailing"; do
+        if validate_path_for_deletion "$variant" > /dev/null 2>&1; then
+            echo "BYPASS: validate_path_for_deletion accepted $variant (base: $target)"
+            exit 1
+        fi
+    done
+done
+
+# Non-existent account root with uppercase /USERS prefix must also be rejected.
+if validate_path_for_deletion "/USERS/nonexistent-account" > /dev/null 2>&1; then
+    echo "BYPASS: accepted uppercase account root"
+    exit 1
+fi
+
+# Legitimate user cache paths must remain allowed.
+mkdir -p "$HOME/Library/Caches/com.example.safeapp"
+validate_path_for_deletion "$HOME/Library/Caches/com.example.safeapp/item.cache" > /dev/null 2>&1 || {
+    echo "REGRESSION: legitimate cache path rejected"
+    exit 1
+}
+EOF
+
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+}
+
+@test "custom tool root validator rejects poisoned MISE_CACHE_DIR, COREPACK_HOME, and CARGO_HOME" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+safe_clean() { echo "UNEXPECTED_CLEAN:$*"; exit 1; }
+
+mkdir -p "$HOME/Downloads" "$HOME/Documents" "$HOME/custom-unmarked"
+ln -s "$HOME/Documents" "$HOME/link-to-docs"
+
+poisoned_roots=(
+    "/"
+    "/tmp"
+    "/System/Library"
+    "/etc"
+    "$HOME"
+    "$HOME/"
+    "$HOME//Downloads"
+    "$HOME/./Downloads"
+    "$HOME/Downloads"
+    "$HOME/Documents"
+    "$HOME/Desktop"
+    "$HOME/Library"
+    "$HOME/Library/Application Support"
+    "$HOME/Library/Caches"
+    "$HOME/Library/Containers"
+    "$HOME/.ssh"
+    "$HOME/.aws"
+    "$HOME/.claude"
+    "$HOME/.codex"
+    "$HOME/foo/../Documents"
+    "$HOME/link-to-docs"
+    "$(LC_ALL=C tr '[:lower:]' '[:upper:]' <<< "$HOME/Downloads")"
+    "relative/path"
+    $'/\n/tmp/x'
+)
+
+for bad in "${poisoned_roots[@]}"; do
+    if _mole_validate_custom_tool_root "$bad" > /dev/null 2>&1; then
+        echo "BYPASS: _mole_validate_custom_tool_root accepted: $bad"
+        exit 1
+    fi
+
+    MISE_CACHE_DIR="$bad" clean_dev_mise
+    COREPACK_HOME="$bad" clean_corepack_cache
+
+    resolved=$(resolve_tool_home "$bad" "$HOME/.cargo")
+    [[ "$resolved" == "$HOME/.cargo" ]] || {
+        echo "BYPASS: resolve_tool_home did not fall back for $bad (got $resolved)"
+        exit 1
+    }
+done
+
+# Relocated COREPACK_HOME without Corepack structural markers must be skipped
+# when the corepack binary is absent.
+COREPACK_HOME="$HOME/custom-unmarked" clean_corepack_cache
+EOF
+
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+}
+
+@test "custom tool root validator still accepts real relocated tool homes" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+safe_clean() { echo "CLEAN:$2|$1"; }
+
+mkdir -p "$HOME/.local/share/cargo" "$HOME/Library/Caches/mise" "$HOME/.local/share/corepack-home/v1"
+for good in "$HOME/.local/share/cargo" "$HOME/Library/Caches/mise" "$HOME/.local/share/corepack-home"; do
+    got=$(_mole_validate_custom_tool_root "$good") || { echo "REJECTED: $good"; exit 1; }
+    [[ "$got" == "$good" ]] || { echo "REWROTE: $good -> $got"; exit 1; }
+done
+[[ "$(resolve_tool_home "$HOME/.local/share/cargo" "$HOME/.cargo")" == "$HOME/.local/share/cargo" ]] ||
+    { echo "resolve_tool_home dropped a valid CARGO_HOME"; exit 1; }
+MISE_CACHE_DIR="$HOME/Library/Caches/mise" clean_dev_mise
+COREPACK_HOME="$HOME/.local/share/corepack-home" clean_corepack_cache
+EOF
+
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEAN:mise cache|$HOME/Library/Caches/mise/*"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEAN:Corepack cache|$HOME/.local/share/corepack-home/v1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "home-relative protection holds when HOME is spelled with redundant slashes" {
+    run env HOME="$HOME//" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+real_home="${HOME%%/}"
+real_home="${real_home%/}"
+for target in "$real_home/.config" "$real_home/.local/share" "$real_home/Library/Application Support/Steam"; do
+    MOLE_UNINSTALL_MODE=1 should_protect_path "$target" || { echo "UNPROTECTED: $target with HOME=$HOME"; exit 1; }
+done
+if _mole_validate_custom_tool_root "$real_home/Downloads" > /dev/null 2>&1; then
+    echo "validator accepted Downloads with HOME=$HOME"; exit 1
+fi
 EOF
 
     [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
