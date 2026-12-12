@@ -1653,6 +1653,27 @@ assert b'Cleaning fixture...' not in raw.split(b'Error:', 1)[1], raw
 PY
 }
 
+@test "loading Mole turns off an inherited noclobber so scratch rewrites succeed" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" SHELLOPTS=noclobber /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+[[ $- == *C* ]] || { echo "fixture did not inherit noclobber"; exit 1; }
+source "$PROJECT_ROOT/lib/core/base.sh"
+tmp=$(mktemp "$HOME/noclobber.XXXXXX")
+printf 'rewritten\n' > "$tmp"
+cat "$tmp"
+rm -f "$tmp" # SAFE: mktemp file created above
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == "rewritten" ]]
+}
+
+@test "install.sh turns off an inherited noclobber before it writes anything" {
+    # install.sh runs without sourcing base.sh, so it carries its own `set +C`
+    # at top level, before the first function or command that writes a file.
+    run awk '/^set \+C$/ && !first_code { found = 1 } /^[a-z_]+\(\) *\{|^[a-z_]+=|^if |^for / { first_code = 1 } END { exit found ? 0 : 1 }' "$PROJECT_ROOT/install.sh"
+    [ "$status" -eq 0 ]
+}
+
 @test "loading Mole appends /usr/sbin and /sbin to a PATH without them" {
     run env -i HOME="$HOME" PATH="/usr/bin:/bin" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -1879,4 +1900,29 @@ PROBE
     local total=0 count
     while IFS=: read -r _ count; do total=$((total + count)); done <<< "$output"
     [ "$total" -ge 20 ]
+}
+
+@test "update_inline_spinner_message skips identical message and stop_inline_spinner clears quickly" {
+    if ! /usr/bin/script -q /dev/null /usr/bin/true < /dev/null > /dev/null 2>&1; then
+        skip "script cannot allocate a TTY in this environment"
+    fi
+    local trace="$BATS_TEST_TMPDIR/spinner-mktemp.trace"
+    : > "$trace"
+    # shellcheck disable=SC2016  # inner bash expands these from its environment
+    PROJECT_ROOT="$PROJECT_ROOT" HOME="$HOME" TERM=xterm-256color COLUMNS=80 TRACE="$trace" \
+        /usr/bin/script -q /dev/null /bin/bash --noprofile --norc -c '
+            source "$PROJECT_ROOT/lib/core/common.sh"
+            mktemp() { echo call >> "$TRACE"; command mktemp "$@"; }
+            start_inline_spinner "Working..."
+            before=$(wc -l < "$TRACE" | tr -d " ")
+            update_inline_spinner_message "Working..."
+            after_same=$(wc -l < "$TRACE" | tr -d " ")
+            update_inline_spinner_message "Finishing..."
+            after_diff=$(wc -l < "$TRACE" | tr -d " ")
+            stop_inline_spinner
+            printf "COUNTS=%s:%s:%s\n" "$before" "$after_same" "$after_diff"
+        ' < /dev/null > "$BATS_TEST_TMPDIR/spinner.out" 2>&1
+    local out
+    out=$(cat "$BATS_TEST_TMPDIR/spinner.out")
+    [[ "$out" == *"COUNTS=1:1:2"* ]] || { echo "$out"; return 1; }
 }

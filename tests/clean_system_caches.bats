@@ -163,6 +163,47 @@ EOF
     rm -rf "$test_cache"
 }
 
+@test "clean_service_worker_cache protects a domain named only in the origin index" {
+    # Chromium's layout: <origin hash>/<cache UUID>/, with the origin kept in
+    # <origin hash>/index.txt (protobuf fields 2 and 3), never in a folder name.
+    local test_cache="$HOME/sw_origin_index"
+    local kept="$test_cache/0123456789abcdef0123456789abcdef01234567"
+    local other="$test_cache/fedcba9876543210fedcba9876543210fedcba98"
+    mkdir -p "$kept/11111111-2222-4333-8444-555555555555" "$other/66666666-7777-4888-9999-aaaaaaaaaaaa"
+    printf x > "$kept/11111111-2222-4333-8444-555555555555/entry"
+    printf x > "$other/66666666-7777-4888-9999-aaaaaaaaaaaa/entry"
+    printf '\x0a\x13offline-asset-cache\x12\x18https://mail.google.com/\x1a\x18https://mail.google.com/' \
+        > "$kept/index.txt"
+    printf '\x0a\x05cache\x12\x14https://example.com/\x1a\x14https://example.com/' > "$other/index.txt"
+    # An index that cannot be read leaves the origin unknown, so it stays too.
+    local unread="$test_cache/9b1f6d0c2e5a4b7f8c3d1e0a9f8b7c6d5e4f3a2b"
+    mkdir -p "$unread/3c1f8e2a-5b4d-4e6f-9a7b-1c2d3e4f5a6b"
+    printf x > "$unread/3c1f8e2a-5b4d-4e6f-9a7b-1c2d3e4f5a6b/entry"
+    printf '\x0a\x05cache\x12\x15https://example.org/' > "$unread/index.txt"
+    chmod 000 "$unread/index.txt"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" CACHE="$test_cache" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/caches.sh"
+DRY_RUN=true
+PROTECTED_SW_DOMAINS=(mail.google.com)
+app_support_path_held_by_singleton() { return 1; }
+record_dry_run_cleanup_target() { :; }
+mole_record_user_sink_dry_run_target() { echo "RECORD:${1#"$CACHE"/}"; }
+clean_service_worker_cache "TestBrowser" "$CACHE"
+EOF
+
+    chmod 600 "$unread/index.txt"
+    rm -rf "$test_cache"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RECORD:fedcba9876543210fedcba9876543210fedcba98/66666666-7777-4888-9999-aaaaaaaaaaaa"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"RECORD:0123456789abcdef0123456789abcdef01234567/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"RECORD:9b1f6d0c2e5a4b7f8c3d1e0a9f8b7c6d5e4f3a2b/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"2 protected"* ]] || { echo "$output"; return 1; }
+}
+
 # Regression for #724: MV3 extension SW caches are keyed by origin hash,
 # so the PROTECTED_SW_DOMAINS domain-match never fires for them. The
 # whitelist is the only escape hatch users have, respect it here.
@@ -522,8 +563,10 @@ EOF
 }
 
 @test "clean_project_caches skips an unwalkable CloudStorage root before scanning it" {
+    mkdir -p "$HOME/.config/mole"
     mkdir -p "$HOME/Library/CloudStorage/Drive/project/.next/cache"
     mkdir -p "$HOME/Projects/app/.next/cache"
+    printf '%s\n' "$HOME/Library/CloudStorage" "$HOME/Projects" > "$HOME/.config/mole/purge_paths"
     touch "$HOME/Library/CloudStorage/Drive/project/package.json" \
         "$HOME/Library/CloudStorage/Drive/project/.next/cache/cloud.cache" \
         "$HOME/Projects/app/package.json" "$HOME/Projects/app/.next/cache/local.cache"
@@ -561,7 +604,7 @@ EOF
     # Coverage loss is still reported once as a skipped root.
     [[ "$output" == *"skipped 1 slow/incomplete root scan"* ]] || { printf '%s\n' "$output"; return 1; }
 
-    rm -rf "$HOME/Library/CloudStorage" "$HOME/Projects" "$HOME/find-calls" "$HOME/find-stub.sh"
+    rm -rf "$HOME/.config/mole" "$HOME/Library/CloudStorage" "$HOME/Projects" "$HOME/find-calls" "$HOME/find-stub.sh"
 }
 
 @test "clean_project_caches groups pycache directories by project root" {
@@ -1626,6 +1669,35 @@ EOF
     [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
 }
 
+@test "clean_project_caches keeps a whitelisted cache found under a differently cased root" {
+    # The default project roots include ~/dev. On a case-insensitive volume an
+    # on-disk ~/Dev answers to it, so the scan reports ~/dev/app/build, while
+    # the user writes the whitelist entry with the spelling Finder shows.
+    local fixture_home
+    fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/cased-root"
+    mkdir -p "$fixture_home/Dev/app/.dart_tool" "$fixture_home/Dev/app/build/outputs" \
+        "$fixture_home/.config/mole"
+    if [[ ! -d "$fixture_home/dev" ]]; then
+        skip "volume is case-sensitive"
+    fi
+    touch "$fixture_home/Dev/app/pubspec.yaml" "$fixture_home/Dev/app/.dart_tool/package_config.json"
+    echo "keep me" > "$fixture_home/Dev/app/build/outputs/app.apk"
+    printf '%s\n' "$fixture_home/Dev/app/build" > "$fixture_home/.config/mole/whitelist"
+
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+MOLE_DRY_RUN=0
+MOLE_CURRENT_COMMAND=clean
+clean_project_caches
+# The scan reached the project: its .dart_tool went.
+[[ ! -e "$HOME/Dev/app/.dart_tool" ]] || { echo "SCAN_MISSED"; exit 1; }
+[[ -f "$HOME/Dev/app/build/outputs/app.apk" ]] || { echo "LOST_WHITELISTED_BUILD"; exit 1; }
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+}
+
 @test "clean_project_caches scans configured roots instead of HOME" {
     local fixture_home
     fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/configured-roots"
@@ -1937,9 +2009,13 @@ discover_project_cache_roots() { printf '%s\n' "$HOME/root"; }
 get_optimal_parallel_jobs() { printf '1\n'; }
 scan_project_cache_root() {
 	: > "$2"
+	local sleep_pid=""
+	trap 'if [[ -n "$sleep_pid" ]]; then kill "$sleep_pid" 2> /dev/null || true; wait "$sleep_pid" 2> /dev/null || true; fi; exit 143' TERM
+	sleep 10 &
+	sleep_pid=$!
+	printf '%s\n' "$sleep_pid" > "$HOME/worker-sleep.pid"
 	touch "$HOME/worker-started"
-	trap 'exit 143' TERM
-	sleep 1
+	wait "$sleep_pid" || true
 	touch "$HOME/worker-survived"
 }
 process_project_cache_matches() { :; }
@@ -1959,9 +2035,13 @@ done
 kill -TERM "$parent_pid"
 parent_rc=0
 wait "$parent_pid" || parent_rc=$?
-sleep 0.1
-printf 'PARENT_RC=%s WORKER_SURVIVED=%s\n' \
-	"$parent_rc" "$([[ -e "$HOME/worker-survived" ]] && printf yes || printf no)"
+worker_sleep_pid=$(cat "$HOME/worker-sleep.pid")
+worker_survived=no
+if [[ -e "$HOME/worker-survived" ]] || kill -0 "$worker_sleep_pid" 2> /dev/null; then
+	kill "$worker_sleep_pid" 2> /dev/null || true
+	worker_survived=yes
+fi
+printf 'PARENT_RC=%s WORKER_SURVIVED=%s\n' "$parent_rc" "$worker_survived"
 EOF
 
 	[ "$status" -eq 0 ] || return 1

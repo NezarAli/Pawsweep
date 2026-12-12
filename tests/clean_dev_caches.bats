@@ -3636,8 +3636,10 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 stop_section_spinner() { :; }
-# Signals real processes when not stubbed; tests/clean_automation_browsers.bats owns it.
+# Both read the host process list and may report or signal real processes;
+# tests/clean_automation_browsers.bats and tests/clean_orphan_dev_servers.bats own them.
 clean_dev_automation_browsers() { :; }
+clean_dev_orphan_servers() { :; }
 clean_sqlite_temp_files() { :; }
 clean_dev_npm() { echo "npm"; }
 clean_homebrew() { echo "brew"; }
@@ -4659,6 +4661,82 @@ EOF
     [[ "$output" == *"LINKED_CACHES kept kept kept kept gone kept kept kept kept"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *$'SAFE PHP Composer cache\nROW NuGet HTTP cache\nLANGS rc=130'* ]] || { echo "$output"; return 1; }
     [[ "$output" != *"ROW NuGet plugins cache"* && "$output" != *"SAFE Bazel cache"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_arduino_staging_cache clears downloaded archives only while Arduino is not running (#2259)" {
+    run env HOME="$BATS_TEST_TMPDIR/arduino-home" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" \
+        MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/bin/clean.sh"
+load_mole_whitelist "$HOME"
+DRY_RUN=false
+export DRY_RUN
+mole_pgrep_any() { echo "PROBE $*"; return 1; }
+arduino_process_state || true
+arduino="$HOME/Library/Arduino15"
+staging="$arduino/staging"
+seed() {
+    mkdir -p "$staging/packages" "$staging/libraries" \
+        "$arduino/packages/esp32/hardware/esp32/3.0.0" \
+        "$HOME/Documents/Arduino/Blink"
+    printf 'pkg' > "$staging/packages/esp32-3.0.0.tar.gz"
+    printf 'lib' > "$staging/libraries/WiFi-1.2.7.zip"
+    printf 'idx' > "$arduino/package_index.json"
+    printf 'core' > "$arduino/packages/esp32/hardware/esp32/3.0.0/boards.txt"
+    printf 'sketch' > "$HOME/Documents/Arduino/Blink/Blink.ino"
+}
+report() {
+    local p
+    for p in "$staging/packages/esp32-3.0.0.tar.gz" "$staging/libraries/WiFi-1.2.7.zip" \
+        "$staging/packages" "$staging/libraries" \
+        "$arduino/package_index.json" \
+        "$arduino/packages/esp32/hardware/esp32/3.0.0/boards.txt" \
+        "$HOME/Documents/Arduino/Blink/Blink.ino"; do
+        if [[ -e "$p" ]]; then printf ' kept'; else printf ' gone'; fi
+    done
+}
+arduino_process_state() { return "$OWNER_STATE"; }
+for OWNER_STATE in 0 1 2; do
+    seed
+    out=$(clean_arduino_staging_cache 2>&1) || { echo "RC:$OWNER_STATE:$?"; exit 1; }
+    unknown=$(printf '%s\n' "$out" | grep -c 'stopped (process state unknown)' || true)
+    echo "STATE=$OWNER_STATE$(report) UNKNOWN=$unknown"
+done
+# Linked staging, Arduino15, or packages/libraries folders are never followed.
+seed
+mv "$staging" "$HOME/elsewhere-staging"
+ln -s "$HOME/elsewhere-staging" "$staging"
+OWNER_STATE=1
+clean_arduino_staging_cache > /dev/null 2>&1 || { echo "RC:linked-staging:$?"; exit 1; }
+staging="$HOME/elsewhere-staging"
+echo "LINKED_STAGING$(report)"
+rm "$HOME/Library/Arduino15/staging"
+mv "$HOME/elsewhere-staging" "$HOME/Library/Arduino15/staging"
+staging="$HOME/Library/Arduino15/staging"
+seed
+mkdir -p "$HOME/elsewhere-sub"
+for sub in packages libraries; do
+    mv "$staging/$sub" "$HOME/elsewhere-sub/$sub"
+    ln -s "$HOME/elsewhere-sub/$sub" "$staging/$sub"
+done
+clean_arduino_staging_cache > /dev/null 2>&1 || { echo "RC:linked-sub:$?"; exit 1; }
+for sub in packages libraries; do
+    [[ -L "$staging/$sub" ]] || { echo "UNLINKED:$sub"; exit 1; }
+done
+staging="$HOME/elsewhere-sub"
+echo "LINKED_SUB$(report)"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"PROBE -x Arduino IDE -x Arduino -x arduino-cli -f /Arduino( IDE)?[.]app/"* ]] || { echo "$output"; return 1; }
+    # Order: pkg archive, lib archive, staging/packages dir, staging/libraries dir,
+    # package_index.json, installed core, user sketch.
+    [[ "$output" == *"STATE=0 kept kept kept kept kept kept kept UNKNOWN=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"STATE=1 gone gone kept kept kept kept kept UNKNOWN=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"STATE=2 kept kept kept kept kept kept kept UNKNOWN=1"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LINKED_STAGING kept kept kept kept kept kept kept"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"LINKED_SUB kept kept kept kept kept kept kept"* ]] || { echo "$output"; return 1; }
 }
 
 @test "clean_project_caches cleans flutter .dart_tool and build directories" {
@@ -5781,6 +5859,8 @@ else
     clean_dev_go() { :; }
 fi
 clean_dev_rust() { echo later-section >> "$HOME/trace"; return 143; }
+clean_dev_automation_browsers() { echo later-section >> "$HOME/trace"; }
+clean_dev_orphan_servers() { echo later-section >> "$HOME/trace"; }
 rc=0
 clean_developer_tools || rc=$?
 printf 'RC=%s CANCEL=%s\n' "$rc" "${MOLE_CLEAN_CANCEL_STATUS:-0}"
@@ -6722,4 +6802,87 @@ state=0; rustup_process_state || state=$?
 [[ $state -eq 1 ]] || { echo "unrelated process blocked downloads: $state"; exit 1; }
 SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "clean_pnpm_stores resolves store path directly without a separate --version fork" {
+    local test_home="$HOME/pnpm-direct-home"
+    rm -rf "$test_home"
+    mkdir -p "$test_home/bin" "$test_home/store"
+    cat > "$test_home/bin/pnpm" <<'SCRIPT'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/pnpm.log"
+if [[ "${1:-} ${2:-}" == "store path" ]]; then
+    if [[ -n "${PNPM_TEST_RC:-}" ]]; then
+        exit "$PNPM_TEST_RC"
+    fi
+    printf '%s\n' "$HOME/store"
+    exit 0
+fi
+exit 0
+SCRIPT
+    chmod +x "$test_home/bin/pnpm"
+
+    run env HOME="$test_home" PATH="$test_home/bin:/usr/bin:/bin" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+pnpm_process_blocks_prune() { return 1; }
+list_installed_pnpm_binaries() { printf '%s\n' "$HOME/bin/pnpm"; }
+is_safe_pnpm_store_path() { [[ "$1" == "$HOME/store" ]]; }
+clean_tool_cache() { printf 'CLEANED=%s|%s\n' "$1" "$2"; }
+
+clean_pnpm_stores
+echo "---"
+PNPM_TEST_RC=1 clean_pnpm_stores
+echo "---"
+sig_rc=0
+PNPM_TEST_RC=130 clean_pnpm_stores || sig_rc=$?
+printf 'SIG_RC=%d\n' "$sig_rc"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local log_calls=""
+    log_calls=$(cat "$test_home/pnpm.log")
+    [[ "$log_calls" != *"--version"* ]] || { echo "$log_calls"; return 1; }
+    [[ "$output" == *"CLEANED=pnpm cache|$test_home/store"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SIG_RC=130"* ]] || { echo "$output"; return 1; }
+}
+
+@test "mole_docker_endpoint_is_local reads the current context on every call" {
+    local test_home="$HOME/docker-context-home"
+    rm -rf "$test_home"
+    mkdir -p "$test_home/bin"
+    cat > "$test_home/bin/docker" <<'SCRIPT'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/docker_endpoint.calls"
+# The selected context lives in docker config, as after docker context use.
+read -r context < "$HOME/docker_context"
+case "$context" in
+    local) echo "unix:///var/run/docker.sock"; exit 0 ;;
+    remote) echo "tcp://10.0.0.5:2376"; exit 0 ;;
+    fail) exit 1 ;;
+    interrupted) exit 130 ;;
+esac
+SCRIPT
+    chmod +x "$test_home/bin/docker"
+
+    run env HOME="$test_home" PATH="$test_home/bin:/usr/bin:/bin" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+: > "$HOME/docker_endpoint.calls"
+# Same environment throughout: only the selected context changes between calls.
+for context in local remote local fail interrupted; do
+    echo "$context" > "$HOME/docker_context"
+    rc=0
+    mole_docker_endpoint_is_local || rc=$?
+    printf '%s=%s ' "$context" "$rc"
+done
+calls=$(wc -l < "$HOME/docker_endpoint.calls")
+printf '\nCALLS=%s\n' "${calls// /}"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"local=0 remote=1 local=0 fail=2 interrupted=130 "* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CALLS=5"* ]] || { echo "$output"; return 1; }
 }

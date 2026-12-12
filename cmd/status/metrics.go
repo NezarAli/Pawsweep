@@ -268,6 +268,7 @@ type Collector struct {
 	processEnrichment processEnrichment
 	hasProcessData    bool
 	readDesktopPower  func() float64
+	skipTUIUnused     bool
 }
 
 type collectedMetrics struct {
@@ -333,12 +334,21 @@ func NewCollector(options ProcessWatchOptions) *Collector {
 	return c
 }
 
-func collectHostInfo() *host.InfoStat {
+var collectHostInfoFunc = collectGopsutilHostInfo
+
+func collectGopsutilHostInfo() *host.InfoStat {
 	hostInfo, _ := host.Info()
 	if hostInfo == nil {
 		hostInfo = &host.InfoStat{}
 	}
 	return hostInfo
+}
+
+func collectHostInfo() *host.InfoStat {
+	if info := collectHostInfoFunc(); info != nil {
+		return info
+	}
+	return &host.InfoStat{}
 }
 
 func collectConcurrently(tasks ...func() error) error {
@@ -440,6 +450,10 @@ func (c *Collector) collectFull() (MetricsSnapshot, error) {
 		next.cpuECores = collected.cpuStats.ECoreCount
 	}
 
+	// Share one AppleSmartBattery ioreg read across the concurrent battery
+	// and thermal collectors in this sweep.
+	sb := &smartBatteryReader{}
+
 	// Launch independent collection tasks.
 	tasks := []func() error{
 		func() error { return cpuErr },
@@ -459,11 +473,7 @@ func (c *Collector) collectFull() (MetricsSnapshot, error) {
 			}
 			return
 		},
-		func() error {
-			collected.trashSize, collected.trashApprox = collectTrashSize()
-			next.trashSize, next.trashApprox = collected.trashSize, collected.trashApprox
-			return nil
-		},
+
 		func() (err error) { collected.diskIO = c.collectDiskIO(now); return nil },
 		func() (err error) { collected.netStats = c.collectNetworkFull(now); return nil },
 		func() error {
@@ -472,12 +482,12 @@ func (c *Collector) collectFull() (MetricsSnapshot, error) {
 			return nil
 		},
 		func() error {
-			collected.batteryStats, _ = collectBatteries()
+			collected.batteryStats, _ = collectBatteriesWith(sb)
 			next.batteries = slices.Clone(collected.batteryStats)
 			return nil
 		},
 		func() error {
-			collected.thermalStats = collectThermal()
+			collected.thermalStats = collectThermalWith(sb)
 			next.thermal = collected.thermalStats
 			return nil
 		},
@@ -490,19 +500,28 @@ func (c *Collector) collectFull() (MetricsSnapshot, error) {
 			}
 			return
 		},
-		func() (err error) {
-			// Bluetooth is slow; cache for 30s.
-			if now.Sub(c.lastBTAt) > 30*time.Second || len(c.lastBT) == 0 {
-				collected.btStats = c.collectBluetooth(now)
-				c.lastBT = collected.btStats
-				c.lastBTAt = now
-			} else {
-				collected.btStats = c.lastBT
-			}
-			next.bluetooth = slices.Clone(collected.btStats)
-			return nil
-		},
 		func() error { return collectProcessesInto(&collected) },
+	}
+	if !c.skipTUIUnused {
+		tasks = append(tasks,
+			func() error {
+				collected.trashSize, collected.trashApprox = collectTrashSize()
+				next.trashSize, next.trashApprox = collected.trashSize, collected.trashApprox
+				return nil
+			},
+			func() (err error) {
+				// Bluetooth is slow; cache for 30s.
+				if now.Sub(c.lastBTAt) > 30*time.Second || len(c.lastBT) == 0 {
+					collected.btStats = c.collectBluetooth(now)
+					c.lastBT = collected.btStats
+					c.lastBTAt = now
+				} else {
+					collected.btStats = c.lastBT
+				}
+				next.bluetooth = slices.Clone(collected.btStats)
+				return nil
+			},
+		)
 	}
 	// Hardware info is expensive and rarely changes, so refresh it every 10
 	// minutes. Its subprocesses join the burst instead of running after it.

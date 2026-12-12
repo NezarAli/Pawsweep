@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -106,8 +107,11 @@ func measureInsightSizeWithPublication(ctx context.Context, path string, publica
 }
 
 func isOldDownloadsOverviewPath(path string) bool {
+	if path == "" {
+		return false
+	}
 	home := os.Getenv("HOME")
-	return home != "" && path == filepath.Join(home, "Downloads")
+	return home != "" && filepath.Clean(path) == filepath.Join(filepath.Clean(home), "Downloads")
 }
 
 // measureOldDownloads calculates total size of files in a directory
@@ -118,6 +122,7 @@ func measureOldDownloads(ctx context.Context, dir string, daysOld int) (int64, e
 	var failures scanFailures
 	cutoff := time.Now().AddDate(0, 0, -daysOld)
 	var total int64
+	seen := make(map[[2]uint64]struct{})
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -153,7 +158,15 @@ func measureOldDownloads(ctx context.Context, dir string, daysOld int) (int64, e
 				failures.record(err)
 				total += size
 			} else {
-				total += info.Size()
+				// The filtered row counts each visible loose hardlink only once.
+				if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+					key := [2]uint64{uint64(uint32(stat.Dev)), stat.Ino}
+					if _, counted := seen[key]; counted {
+						continue
+					}
+					seen[key] = struct{}{}
+				}
+				total += getActualFileSize(filepath.Join(dir, entry.Name()), info)
 			}
 		}
 	}

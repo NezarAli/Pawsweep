@@ -94,11 +94,14 @@ type fileEntry struct {
 }
 
 type scanResult struct {
+	directory  directoryVersion
 	State      scanState
 	Entries    []dirEntry
 	LargeFiles []fileEntry
 	TotalSize  int64
 	TotalFiles int64
+	// The overview omits these direct children even when a bounded browse listing drops them.
+	hasOverviewIgnoredDirs bool
 	// hasSharedFiles means this tree encountered a hardlink or a fully
 	// shared clone. Its size depends on identities tracked by this scan,
 	// which a directory cache cannot replay for sibling directories.
@@ -116,14 +119,16 @@ func (r scanResult) persistable() bool {
 }
 
 type cacheEntry struct {
-	State        scanState
-	Entries      []dirEntry
-	LargeFiles   []fileEntry
-	TotalSize    int64
-	TotalFiles   int64
-	ModTime      time.Time
-	ScanTime     time.Time
-	NeedsRefresh bool
+	State                  scanState
+	Entries                []dirEntry
+	LargeFiles             []fileEntry
+	TotalSize              int64
+	TotalFiles             int64
+	DirectoryID            directoryIdentity
+	ModTime                time.Time
+	ScanTime               time.Time
+	NeedsRefresh           bool
+	HasOverviewIgnoredDirs bool
 	// SchemaVersion guards against reusing cache written by an older binary
 	// with different sizing semantics. Entries not at cacheSchemaVersion are
 	// rejected on load. Old caches decode this as 0.
@@ -131,6 +136,7 @@ type cacheEntry struct {
 }
 
 type historyEntry struct {
+	directory     directoryVersion
 	State         scanState
 	Path          string
 	Entries       []dirEntry
@@ -223,6 +229,7 @@ type model struct {
 	selected            int
 	offset              int
 	status              string
+	scanErr             string
 	totalSize           int64
 	scanning            bool
 	spinner             int
@@ -237,6 +244,7 @@ type model struct {
 	deleteTarget        *dirEntry
 	deleting            bool
 	deleteCount         *int64
+	deleteNotice        string
 	cache               map[string]historyEntry
 	largeSelected       int
 	largeOffset         int
@@ -276,6 +284,8 @@ type model struct {
 	liveScanningPaths   map[string]bool
 	liveEntryIndex      map[string]int
 	liveEntriesDirty    bool
+	liveScanStatusPath  string
+	liveScanStatus      string
 	autoSortLiveEntries bool
 	liveSortMode        liveSortMode
 	simulators          map[string]simulatorInfo
@@ -404,7 +414,7 @@ func (m *model) moveEntrySelection(delta int) {
 	m.noteLiveCursorMove()
 	m.selected = next
 	if !m.inOverviewMode() {
-		m.offset = adjustScrollOffset(m.offset, m.selected, len(m.entries), calculateViewport(m.height, false))
+		m.offset = adjustScrollOffset(m.offset, m.selected, len(m.entries), m.listViewport(false))
 	}
 }
 
@@ -437,7 +447,7 @@ func (m *model) clampEntrySelection() {
 		m.offset = 0
 		return
 	}
-	m.offset = adjustScrollOffset(m.offset, m.selected, len(m.entries), calculateViewport(m.height, false))
+	m.offset = adjustScrollOffset(m.offset, m.selected, len(m.entries), m.listViewport(false))
 }
 
 func (m *model) clampLargeSelection() {
@@ -452,7 +462,7 @@ func (m *model) clampLargeSelection() {
 	if m.largeSelected < 0 {
 		m.largeSelected = 0
 	}
-	m.largeOffset = adjustScrollOffset(m.largeOffset, m.largeSelected, len(m.largeFiles), calculateViewport(m.height, true))
+	m.largeOffset = adjustScrollOffset(m.largeOffset, m.largeSelected, len(m.largeFiles), m.listViewport(true))
 }
 
 // selectedPathSizes returns the sizes the view showed for paths, which is
@@ -548,13 +558,12 @@ func fileEntryName(f fileEntry) string { return f.Name }
 func fileEntryPath(f fileEntry) string { return f.Path }
 func dirEntryPath(e dirEntry) string   { return e.Path }
 
-// filterMatches reports whether an item with the given name and path matches a
-// case-insensitive substring query. Single source of truth for both the
-// Top-files and directory filters so their match semantics cannot drift.
-func filterMatches(name, path, query string) bool {
-	needle := strings.ToLower(query)
+// filterMatchesPrepared reports whether an item with the given name and path
+// matches a pre-lowercased substring query using a cached home prefix.
+// Single source of truth for both the Top-files and directory filters.
+func filterMatchesPrepared(name, path, needle, home string) bool {
 	return strings.Contains(strings.ToLower(name), needle) ||
-		strings.Contains(strings.ToLower(displayPath(path)), needle)
+		strings.Contains(strings.ToLower(displayPathWithHome(path, home)), needle)
 }
 
 // filterByQuery returns the items matching query, or the original slice
@@ -563,9 +572,11 @@ func filterByQuery[T any](all []T, query string, nameOf, pathOf func(T) string) 
 	if query == "" {
 		return all
 	}
-	out := make([]T, 0, len(all))
+	needle := strings.ToLower(query)
+	home := resolveDisplayHome()
+	out := make([]T, 0, min(len(all), 64))
 	for _, item := range all {
-		if filterMatches(nameOf(item), pathOf(item), query) {
+		if filterMatchesPrepared(nameOf(item), pathOf(item), needle, home) {
 			out = append(out, item)
 		}
 	}

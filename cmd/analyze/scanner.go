@@ -44,10 +44,10 @@ type scanFailures struct {
 var duBinary = "/usr/bin/du"
 
 var (
-	// duTimeout bounds one du while a scan lists a folder, where a slow child
-	// can fall back to a partial size without holding the listing up. It also
-	// bounds an overview row in --json, which prints nothing until every row
-	// lands and whose callers often have shorter tool timeouts of their own.
+	// duTimeout bounds an overview row in --json, which prints nothing until
+	// every row lands and whose callers often have shorter tool timeouts of
+	// their own. Folder listings no longer run du: folded directories use the
+	// native walker (measureFoldedDirWithLimiter).
 	duTimeout = 30 * time.Second
 	// overviewDuTimeout bounds an overview row. It has no fallback after its
 	// deadline and shows a spinner meanwhile, so a normal walk of a large
@@ -140,22 +140,24 @@ type scanLimiter struct {
 	// caller can fall back to inline scanning when the budget is saturated.
 	entrySem chan struct{}
 
-	// duSem caps how many `du` subprocesses execute concurrently. Tuned
-	// low (NumCPU capped at 4) because each du process is itself heavily
-	// I/O parallel and saturating the disk hurts wall-clock latency.
+	// duSem caps how many folded directories (node_modules, caches and the
+	// like) are measured at once by the native walker. The name predates the
+	// walker, which replaced a du subprocess per folded directory. Tuned low
+	// (NumCPU capped at 4) because each walk is itself heavily I/O parallel
+	// and saturating the disk hurts wall-clock latency.
 	duSem chan struct{}
 
-	// duQueueSem caps how many goroutines are *queued* to run du.
-	// Distinct from duSem so we don't spawn one goroutine per pending
-	// directory and grow memory linearly with the input set; without
+	// duQueueSem caps how many goroutines are *queued* to measure a folded
+	// directory. Distinct from duSem so we don't spawn one goroutine per
+	// pending directory and grow memory linearly with the input set; without
 	// this bound, large home dirs allocate thousands of stacks waiting
 	// on duSem. Sized at 2x duSem to keep the worker side warm without
 	// unbounded queueing.
 	duQueueSem chan struct{}
 
-	// fastSem caps the workers used by the fallback fast-sizing path
-	// when du is unavailable or rejected. Same scale as entrySem because
-	// the fast path replaces a single du subprocess with one walker.
+	// fastSem caps the subdirectory goroutines the native folded-directory
+	// walker shares across one scan; a subdirectory that finds no free slot
+	// is walked inline. Same scale as entrySem.
 	fastSem chan struct{}
 
 	// seen tracks (dev, ino) of hardlinked files counted so far in this
@@ -248,12 +250,30 @@ func acquireScanPermit(ctx context.Context, sem chan struct{}) error {
 	}
 }
 
-func getDirectorySizeFromDuWithLimiter(ctx context.Context, path string, limiter *scanLimiter) (int64, error) {
-	if err := acquireScanPermit(ctx, limiter.duSem); err != nil {
-		return 0, err
+type foldedDirResult struct {
+	size      int64
+	files     int64
+	hasShared bool
+}
+
+// foldedDirSizeFn lets tests replace the folded-directory native walker
+// without spawning shell stubs; nil uses calculateDirSizeFastResultWithLimiter.
+var foldedDirSizeFn func(ctx context.Context, root string, limiter *scanLimiter, filesScanned, dirsScanned, bytesScanned *int64, currentPath *atomic.Value) (foldedDirResult, error)
+
+func measureFoldedDirWithLimiter(ctx context.Context, root string, limiter *scanLimiter, filesScanned, dirsScanned, bytesScanned *int64, currentPath *atomic.Value) (foldedDirResult, error) {
+	if limiter != nil && limiter.duSem != nil {
+		if err := acquireScanPermit(ctx, limiter.duSem); err != nil {
+			return foldedDirResult{}, err
+		}
+		defer func() { <-limiter.duSem }()
 	}
-	defer func() { <-limiter.duSem }()
-	return getDirectorySizeFromDu(ctx, path)
+	if ctx.Err() != nil {
+		return foldedDirResult{}, ctx.Err()
+	}
+	if fn := foldedDirSizeFn; fn != nil {
+		return fn(ctx, root, limiter, filesScanned, dirsScanned, bytesScanned, currentPath)
+	}
+	return calculateDirSizeFastResultWithLimiter(ctx, root, limiter, filesScanned, dirsScanned, bytesScanned, currentPath)
 }
 
 func scanPathConcurrentAllEntries(ctx context.Context, root string, filesScanned, dirsScanned, bytesScanned *int64, currentPath *atomic.Value) (scanResult, error) {
@@ -275,6 +295,10 @@ func scanPathConcurrentWithLimiter(ctx context.Context, root string, filesScanne
 	if err := ctx.Err(); err != nil {
 		return scanResult{}, err
 	}
+	directory, err := readDirectoryVersion(root)
+	if err != nil {
+		return scanResult{}, err
+	}
 	children, err := readScanDir(root)
 	if err != nil {
 		return scanResult{}, err
@@ -289,6 +313,7 @@ func scanPathConcurrentWithLimiter(ctx context.Context, root string, filesScanne
 	var total int64
 	var localFilesScanned int64
 	var localBytesScanned int64
+	var hasOverviewIgnoredDirs bool
 	var subtreeFilesScanned atomic.Int64
 	var hasSharedFiles atomic.Bool
 	var incomplete atomic.Bool
@@ -407,6 +432,7 @@ scanChildren:
 		}
 
 		if child.IsDir() {
+			hasOverviewIgnoredDirs = hasOverviewIgnoredDirs || overviewDuIgnoreNames[child.Name()]
 			if defaultSkipDirs[child.Name()] {
 				continue
 			}
@@ -439,7 +465,7 @@ scanChildren:
 					}
 					result := scanResult{}
 					if cachePolicy == scanCacheReuse {
-						if cached, state, err := loadStoredOverviewMeasurement(path); err == nil && cached > 0 {
+						if cached, state, err := loadUnfilteredOverviewMeasurement(path); err == nil && cached > 0 {
 							result.TotalSize = cached
 							result.State = state
 						}
@@ -480,7 +506,8 @@ scanChildren:
 				continue
 			}
 
-			// Folded dirs: fast size without expanding.
+			// Folded dirs: size via the native getattrlistbulk walker so they
+			// share hardlink/APFS-clone deduplication and avoid shelling out to du.
 			if shouldFoldDirWithPath(child.Name(), fullPath) {
 				if acquireScanPermit(ctx, duQueueSem) != nil {
 					break scanChildren
@@ -491,27 +518,27 @@ scanChildren:
 						return
 					}
 
-					size, err := getDirectorySizeFromDuWithLimiter(ctx, fullPath, limiter)
+					folded, err := measureFoldedDirWithLimiter(ctx, fullPath, limiter, filesScanned, dirsScanned, bytesScanned, currentPath)
 					if ctx.Err() != nil {
 						return
 					}
-					if size <= 0 && err != nil {
-						size, err = calculateDirSizeFastWithLimiter(ctx, fullPath, limiter, filesScanned, dirsScanned, bytesScanned, currentPath)
-					}
-					if ctx.Err() != nil {
-						return
+					if folded.hasShared {
+						hasSharedFiles.Store(true)
 					}
 					if err != nil {
 						noteFailure(err)
 					}
-					atomic.AddInt64(&total, size)
+					atomic.AddInt64(&total, folded.size)
+					if folded.files > 0 {
+						subtreeFilesScanned.Add(folded.files)
+					}
 					atomic.AddInt64(dirsScanned, 1)
 
 					trySend(ctx, entryChan, dirEntry{
 						Name:       child.Name(),
 						Path:       fullPath,
-						Size:       size,
-						State:      measurementState(size, err),
+						Size:       folded.size,
+						State:      measurementState(folded.size, err),
 						IsDir:      true,
 						LastAccess: time.Time{},
 					}, scanSendTimeout)
@@ -622,8 +649,10 @@ scanChildren:
 		largeFiles[i] = heap.Pop(largeFilesHeap).(fileEntry)
 	}
 
-	// Use Spotlight for large files when it expands the list.
-	if useSpotlight {
+	// Use Spotlight only when the walk found fewer than maxLargeFiles;
+	// findLargeFilesWithSpotlight returns at most maxLargeFiles items, so it
+	// can never replace a full largeFiles slice via len(spotlightFiles) > len(largeFiles).
+	if useSpotlight && len(largeFiles) < maxLargeFiles {
 		spotlightFiles, _ := findLargeFilesWithSpotlight(ctx, root, spotlightMinFileSize)
 		if err := ctx.Err(); err != nil {
 			return scanResult{}, err
@@ -639,13 +668,15 @@ scanChildren:
 		state = scanPartial
 	}
 	return scanResult{
-		State:            state,
-		Entries:          entries,
-		LargeFiles:       largeFiles,
-		TotalSize:        total,
-		TotalFiles:       localFilesScanned + subtreeFilesScanned.Load(),
-		hasSharedFiles:   hasSharedFiles.Load(),
-		transientFailure: transient.Load(),
+		directory:              directory,
+		State:                  state,
+		Entries:                entries,
+		LargeFiles:             largeFiles,
+		TotalSize:              total,
+		TotalFiles:             localFilesScanned + subtreeFilesScanned.Load(),
+		hasOverviewIgnoredDirs: hasOverviewIgnoredDirs,
+		hasSharedFiles:         hasSharedFiles.Load(),
+		transientFailure:       transient.Load(),
 	}, nil
 }
 
@@ -667,6 +698,7 @@ func loadCachedSubdirResult(ctx context.Context, path string, largeFileChan chan
 	}
 
 	result := scanResult{
+		directory:  directoryVersion{directoryIdentity: cached.DirectoryID, ModTime: cached.ModTime},
 		State:      cached.State,
 		Entries:    cached.Entries,
 		LargeFiles: cached.LargeFiles,
@@ -747,9 +779,13 @@ func shouldSkipFileForLargeTracking(path string) bool {
 	return skipExtensions[ext]
 }
 
-// calculateDirSizeFastWithLimiter performs concurrent dir sizing using readScanDir.
-func calculateDirSizeFastWithLimiter(ctx context.Context, root string, limiter *scanLimiter, filesScanned, dirsScanned, bytesScanned *int64, currentPath *atomic.Value) (int64, error) {
+// calculateDirSizeFastResultWithLimiter performs concurrent dir sizing using
+// readScanDir (getattrlistbulk on Darwin) while sharing limiter.seen for
+// hardlink and APFS clone deduplication.
+func calculateDirSizeFastResultWithLimiter(ctx context.Context, root string, limiter *scanLimiter, filesScanned, dirsScanned, bytesScanned *int64, currentPath *atomic.Value) (foldedDirResult, error) {
 	var total atomic.Int64
+	var totalFiles atomic.Int64
+	var hasShared atomic.Bool
 	var wg sync.WaitGroup
 	var failures scanFailures
 
@@ -759,8 +795,12 @@ func calculateDirSizeFastWithLimiter(ctx context.Context, root string, limiter *
 	rootDevice := scanDeviceOf(root)
 	concurrency := min(runtime.NumCPU()*cpuMultiplier, maxWorkers)
 	sem := make(chan struct{}, concurrency)
-	if limiter != nil && limiter.fastSem != nil {
-		sem = limiter.fastSem
+	var seen *sync.Map
+	if limiter != nil {
+		if limiter.fastSem != nil {
+			sem = limiter.fastSem
+		}
+		seen = &limiter.seen
 	}
 
 	var walk func(string)
@@ -771,7 +811,7 @@ func calculateDirSizeFastWithLimiter(ctx context.Context, root string, limiter *
 		default:
 		}
 
-		if currentPath != nil && atomic.LoadInt64(filesScanned)%int64(batchUpdateSize) == 0 {
+		if currentPath != nil && filesScanned != nil && atomic.LoadInt64(filesScanned)%int64(batchUpdateSize) == 0 {
 			currentPath.Store(dirPath)
 		}
 
@@ -790,7 +830,9 @@ func calculateDirSizeFastWithLimiter(ctx context.Context, root string, limiter *
 			}
 			if entry.IsDir() {
 				subDir := filepath.Join(dirPath, entry.Name())
-				atomic.AddInt64(dirsScanned, 1)
+				if dirsScanned != nil {
+					atomic.AddInt64(dirsScanned, 1)
+				}
 				if rootDevice.isScanEntryMountPoint(subDir, entry) {
 					continue
 				}
@@ -806,21 +848,32 @@ func calculateDirSizeFastWithLimiter(ctx context.Context, root string, limiter *
 					walk(subDir)
 				}
 			} else {
-				size, _, err := entry.actualSize(filepath.Join(dirPath, entry.Name()))
+				size, attribution, _, err := entry.countableSize(filepath.Join(dirPath, entry.Name()), seen)
 				failures.record(err)
 				if err == nil {
+					if attribution != fileSizeIndependent {
+						hasShared.Store(true)
+					}
 					localBytes += size
-					localFiles++
+					// The direct scan counts a symlink's bytes but not as a file.
+					if entry.Type()&fs.ModeSymlink == 0 {
+						localFiles++
+					}
 				}
 			}
 		}
 
 		if localBytes > 0 {
 			total.Add(localBytes)
-			atomic.AddInt64(bytesScanned, localBytes)
+			if bytesScanned != nil {
+				atomic.AddInt64(bytesScanned, localBytes)
+			}
 		}
 		if localFiles > 0 {
-			atomic.AddInt64(filesScanned, localFiles)
+			totalFiles.Add(localFiles)
+			if filesScanned != nil {
+				atomic.AddInt64(filesScanned, localFiles)
+			}
 		}
 	}
 
@@ -828,7 +881,11 @@ func calculateDirSizeFastWithLimiter(ctx context.Context, root string, limiter *
 	wg.Wait()
 
 	failures.record(ctx.Err())
-	return total.Load(), failures.err()
+	return foldedDirResult{
+		size:      total.Load(),
+		files:     totalFiles.Load(),
+		hasShared: hasShared.Load(),
+	}, failures.err()
 }
 
 // Use Spotlight (mdfind) to quickly find large files.
@@ -952,8 +1009,11 @@ func measureOverviewSizeWithPublication(ctx context.Context, path string, public
 	// Determine if we should exclude ~/Library (when scanning Home)
 	home := os.Getenv("HOME")
 	excludePath := ""
-	if home != "" && path == home {
-		excludePath = filepath.Join(home, "Library")
+	if home != "" {
+		cleanHome := filepath.Clean(home)
+		if path == cleanHome {
+			excludePath = filepath.Join(cleanHome, "Library")
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, overviewDuTimeout)
@@ -964,7 +1024,8 @@ func measureOverviewSizeWithPublication(ctx context.Context, path string, public
 		size, err = getDirectoryLogicalSizeWithExclude(ctx, path, excludePath, ignoreNames)
 	}
 	if overviewMeasurementStorable(size, err) {
-		store := func() error { return storeOverviewMeasurement(path, size, err != nil) }
+		filtered := excludePath != "" || len(ignoreNames) > 0
+		store := func() error { return storeOverviewSnapshot(path, size, err != nil, filtered) }
 		if publication != nil {
 			if storeErr := publication.commit(store); errors.Is(storeErr, context.Canceled) || errors.Is(storeErr, context.DeadlineExceeded) {
 				return 0, storeErr
@@ -981,14 +1042,6 @@ func measureOverviewSizeWithPublication(ctx context.Context, path string, public
 // bytes until access changes. Transient failures stay unstored.
 func overviewMeasurementStorable(size int64, err error) bool {
 	return size > 0 && (err == nil || isPermissionFailure(err))
-}
-
-func getDirectorySizeFromDu(ctx context.Context, path string) (int64, error) {
-	return getDirectorySizeFromDuWithExclude(ctx, path, "")
-}
-
-func getDirectorySizeFromDuWithExclude(ctx context.Context, path string, excludePath string) (int64, error) {
-	return getDirectorySizeFromDuWithExcludeAndIgnores(ctx, path, excludePath, nil, duTimeout)
 }
 
 // duError keeps a short diagnostic separate from paths and the process status.
@@ -1184,6 +1237,31 @@ func overviewIgnoreNamesForPath(path string) []string {
 		}
 	}
 	return ignoreNames
+}
+
+// overviewMeasurementExcludesSubtrees reports whether an overview measurement
+// of path omits subtrees that a full directory browse counts (Home excludes
+// ~/Library; any directory containing overviewDuIgnoreNames excludes them, and
+// unreadable directories fail closed). Full-browse scanners must not reuse an
+// overview snapshot when this returns true.
+func overviewMeasurementExcludesSubtrees(path string) bool {
+	if path == "" {
+		return false
+	}
+	cleanPath := filepath.Clean(path)
+	if home := os.Getenv("HOME"); home != "" && cleanPath == filepath.Clean(home) {
+		return true
+	}
+	entries, err := os.ReadDir(cleanPath)
+	if err != nil {
+		return true
+	}
+	for _, entry := range entries {
+		if overviewDuIgnoreNames[entry.Name()] && entry.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func getDirectorySizeFromDuSkippingImmediateChild(ctx context.Context, path string, excludePath string, runDuSize func(...string) (int64, error)) (int64, error) {
