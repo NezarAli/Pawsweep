@@ -1496,7 +1496,7 @@ args=" $* "
 case "$args" in
     *" --type d "*)
         [[ "$args" == *" --prune "* ]] || exit 9
-        printf '%s\n' "$HOME/www/test-project/node_modules"
+        printf '%s\0' "$HOME/www/test-project/node_modules"
         ;;
     *" --type f "*)
         [[ "$args" == *" --exclude node_modules "* ]] || exit 10
@@ -1540,7 +1540,7 @@ EOF
 #!/bin/bash
 args=" $* "
 if [[ "$args" == *" --type d "* ]]; then
-    printf '%s\n' \
+    printf '%s\0' \
         "$HOME/www/test-project/node_modules" \
         "$HOME/www/test-project/node_modules/nested/dist"
 fi
@@ -1647,7 +1647,7 @@ EOF
 	mkdir -p "$mock_bin"
 	cat > "$mock_bin/fd" <<'EOF'
 #!/bin/bash
-printf '%s\n' "$HOME/www/test-project/node_modules"
+printf '%s\0' "$HOME/www/test-project/node_modules"
 EOF
 	chmod +x "$mock_bin/fd"
 	cat > "$mock_bin/find" <<'EOF'
@@ -1698,7 +1698,7 @@ mkdir -p "$fixture/project/node_modules" "$fixture/bin"
 cat > "$fixture/bin/fd" <<'STUB'
 #!/bin/bash
 case " $* " in
-    *" --type d "*) printf '%s\n' "$FIXTURE/project/node_modules" ;;
+    *" --type d "*) printf '%s\0' "$FIXTURE/project/node_modules" ;;
 esac
 exit 0
 STUB
@@ -2029,7 +2029,7 @@ run_with_timeout() {
     case "$1" in
         fd)
             if [[ "$probe_mode" == cancelled ]]; then return 130; fi
-            printf '%s\n' "$HOME/probe/project/node_modules"
+            printf '%s\0' "$HOME/probe/project/node_modules"
             printf 'Permission denied\n' >&2
             ;;
         find)
@@ -2714,7 +2714,7 @@ EOF
 }
 
 @test "clean_project_artifacts: removal cancellation stops the next eligible artifact" {
-	for cancellation_status in 124 130; do
+	for cancellation_status in 130 143; do
 		run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" CANCELLATION_STATUS="$cancellation_status" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/clean/project.sh"
@@ -2749,7 +2749,7 @@ EOF
 }
 
 @test "clean_project_artifacts: final activity cancellation stops before any removal" {
-	for cancellation_status in 124 130; do
+	for cancellation_status in 130 143; do
 		run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" CANCELLATION_STATUS="$cancellation_status" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/clean/project.sh"
@@ -2781,6 +2781,87 @@ EOF
 		[[ "$output" != *"REMOVE:"* ]] || return 1
 		[[ "$output" == *"OUTCOME=cancelled"* ]] || return 1
 		[[ "$output" != *"UNEXPECTED_SECOND_REMOVAL"* ]] || return 1
+	done
+}
+
+@test "mo purge removes the remaining artifacts when one removal times out" {
+	local mock_bin="$HOME/slow-rm-bin" project
+	mkdir -p "$mock_bin"
+	cat > "$mock_bin/rm" <<'MOCK'
+#!/bin/bash
+# Delete part of the tree, then stall, like a large node_modules on a slow disk.
+if [[ "$*" == *"/www/slow/node_modules"* ]]; then
+    /bin/rm -f "$HOME/www/slow/node_modules/gone"
+    exec sleep 10
+fi
+exec /bin/rm "$@"
+MOCK
+	chmod +x "$mock_bin/rm"
+	for project in slow quick; do
+		mkdir -p "$HOME/www/$project/node_modules"
+		printf 'payload\n' > "$HOME/www/$project/node_modules/gone"
+		printf 'payload\n' > "$HOME/www/$project/node_modules/kept"
+		touch "$HOME/www/$project/package.json"
+	done
+	# The menu lists the largest project first, so the slow one is removed first.
+	dd if=/dev/zero of="$HOME/www/slow/node_modules/kept" bs=1024 count=256 2> /dev/null
+	touch -t 202001010101 "$HOME"/www/*/node_modules/* "$HOME"/www/*/node_modules
+	/bin/rm -f "$HOME/Library/Logs/mole/operations.log"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PATH="$mock_bin:$PATH" MOLE_SKIP_MAIN=1 \
+		MOLE_TIMEOUT_DISK_VERIFY_SEC=2 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/purge.sh"
+purge_node_modules_is_protected() { return 1; }
+PURGE_SEARCH_PATHS=("$HOME/www")
+start_purge
+perform_purge </dev/null
+EOF
+
+	[ "$status" -eq 1 ] || { echo "status=$status $output"; return 1; }
+	[[ ! -e "$HOME/www/slow/node_modules/gone" && -e "$HOME/www/slow/node_modules/kept" ]] || return 1
+	[[ ! -e "$HOME/www/quick/node_modules" ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"Could not finish removing ~/www/slow/node_modules (stopped after 2s, may be partly removed; delete the rest by hand)"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"Purge incomplete"* && "$output" == *"Items: 1 "* ]] || { echo "$output"; return 1; }
+	local oplog
+	oplog=$(< "$HOME/Library/Logs/mole/operations.log")
+	[[ "$oplog" == *"FAILED $HOME/www/slow/node_modules (removal timed out)"* ]] || { echo "$oplog"; return 1; }
+	[[ "$oplog" == *"session ended at "*", 1 items, "* ]] || { echo "$oplog"; return 1; }
+}
+
+@test "clean_project_artifacts: an activity check that times out keeps only that artifact" {
+	local phase reason
+	for phase in recheck sink; do
+		reason="activity check timed out"
+		[[ "$phase" == recheck ]] || reason="final removal check failed"
+		run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PHASE="$phase" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+purge_node_modules_is_protected() { return 1; }
+for project in first second; do
+    artifact="$HOME/www/$project/node_modules"
+    mkdir -p "$artifact"
+    printf 'payload\n' > "$artifact/file"
+    touch "$HOME/www/$project/package.json"
+    touch -t 202001010101 "$artifact/file" "$artifact"
+done
+PURGE_SEARCH_PATHS=("$HOME/www")
+checks=0
+purge_target_activity_still_safe() {
+    [[ "$1" == */first/node_modules ]] || return 0
+    checks=$((checks + 1))
+    # The delete loop asks first; the final guard inside safe_remove asks again.
+    [[ "$PHASE" == sink && $checks -eq 1 ]] || return 124
+}
+result=0
+clean_project_artifacts </dev/null || result=$?
+printf 'RESULT=%s OUTCOME=%s CHECKS=%s\n' "$result" "$PURGE_RUN_OUTCOME" "$checks"
+EOF
+		[ "$status" -eq 0 ] || { echo "$phase: $output"; return 1; }
+		[[ "$output" == *"RESULT=0 OUTCOME=incomplete CHECKS=$([[ "$phase" == sink ]] && echo 2 || echo 1)"* ]] || { echo "$phase: $output"; return 1; }
+		[[ "$output" == *"Skipped ~/www/first/node_modules ($reason; re-run mo purge to review it again)"* ]] || { echo "$phase: $output"; return 1; }
+		[[ -f "$HOME/www/first/node_modules/file" ]] || return 1
+		[[ ! -e "$HOME/www/second/node_modules" ]] || { echo "$phase: $output"; return 1; }
 	done
 }
 
@@ -2823,7 +2904,8 @@ SCRIPT
 	rm -f "$script_file"
 
 	[ "$status" -eq 0 ] || return 1
-	[[ "$output" == *"RESULT=124 OUTCOME=cancelled"* ]] || return 1
+	[[ "$output" == *"RESULT=0 OUTCOME=incomplete"* ]] || return 1
+	[[ "$output" == *"uncertain-project/node_modules (activity check timed out"* ]] || return 1
 	[[ "$output" != *"UNEXPECTED_REMOVE:"* ]]
 }
 
@@ -3369,6 +3451,77 @@ EOF
 }
 
 # Integration test for bin scanning
+@test "purge drops a failed unit read even when another root covers its partial results" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+mkdir -p "$HOME/www/"{bad,good}/dist
+touch "$HOME/www/"{bad,good}/package.json
+PURGE_SEARCH_PATHS=("$HOME/www" "$HOME/www/bad")
+scan_purge_targets() {
+    if [[ "$1" == "$HOME/www" ]]; then
+        printf '%s\n' "$1/good/dist" > "$2"
+    else
+        printf '%s\n' "$1/dist" > "$2"
+        printf '%s\n' "$2" > "$HOME/bad-unit"
+    fi
+}
+cat() {
+    if [[ -f "$HOME/bad-unit" && "${1:-}" == "$(< "$HOME/bad-unit")" ]]; then
+        command cat "$1"
+        echo hit > "$HOME/injected"
+        return 7
+    fi
+    command cat "$@"
+}
+get_dir_size_kb() { echo 4; }
+is_recently_modified() { _PURGE_ACTIVITY_STATE=old; return 1; }
+purge_target_activity_still_safe() { return 0; }
+safe_remove() { printf 'REVIEW:%s\n' "$1"; }
+MOLE_DRY_RUN=1 clean_project_artifacts </dev/null
+[[ -s "$HOME/injected" && "$PURGE_RUN_OUTCOME" == incomplete ]]
+EOF
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"REVIEW:$HOME/www/good/dist"* ]] || { echo "$output"; return 1; }
+	[[ "$output" != *"REVIEW:$HOME/www/bad/dist"* ]] || { echo "$output"; return 1; }
+}
+
+@test "purge rejects partial deduplication output on sort failure" {
+	local code
+	for code in 7 124 130; do
+		run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" FAIL_CODE="$code" XDG_CACHE_HOME="$HOME/cache-$code" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+export MOLE_SKIP_MAIN=1 MOLE_DRY_RUN=1
+source "$PROJECT_ROOT/bin/purge.sh"
+mkdir -p "$HOME/www/good/dist"
+touch "$HOME/www/good/package.json"
+PURGE_SEARCH_PATHS=("$HOME/www")
+scan_purge_targets() { printf '%s\n' "$1/good/dist" > "$2"; }
+sort() {
+    if [[ "${1:-}" == -u && "${2:-}" == *mole-purge-dedupe* ]]; then
+        command sort "$@"
+        echo hit > "$HOME/sort-failed-$FAIL_CODE"
+        return "$FAIL_CODE"
+    fi
+    command sort "$@"
+}
+get_dir_size_kb() { echo 4; }
+is_recently_modified() { _PURGE_ACTIVITY_STATE=old; return 1; }
+purge_target_activity_still_safe() { return 0; }
+safe_remove() { printf 'REVIEW:%s\n' "$1"; }
+log_operation_session_end() { echo "END:$*"; }
+start_purge
+[[ -f "$XDG_CACHE_HOME/mole/purge_scanning" ]] || exit 2
+perform_purge </dev/null
+EOF
+		[ "$status" -eq "$code" ] || { echo "$output"; return 1; }
+		[ -s "$HOME/sort-failed-$code" ]
+		[ ! -e "$HOME/cache-$code/mole/purge_scanning" ]
+		[[ "$output" != *"REVIEW:"* ]] || { echo "$output"; return 1; }
+		[[ "$output" == *"END:purge 0 0"* ]] || { echo "$output"; return 1; }
+	done
+}
+
 @test "scan_purge_targets: includes .NET bin directories with Debug/Release" {
 	mkdir -p "$HOME/www/dotnet-app/bin/Debug"
 	touch "$HOME/www/dotnet-app/MyProject.csproj"
@@ -3412,3 +3565,46 @@ EOF
 	[[ "$result" == "SKIPPED" ]]
 }
 
+
+@test "scan_purge_targets: newline paths never reach line filters as sibling candidates" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/clean/project.sh"
+root=$(mktemp -d "$HOME/line-scan.XXXXXX")
+mkdir -p "$root/normal/node_modules" "$root/bad"$'\n'"/node_modules" "$root/mid"$'\n'"name/node_modules" "$HOME/.cache/mole"
+export TRACE="$root/trace"
+is_safe_project_artifact() {
+    printf '%s\n' "$1" >> "$TRACE"
+    return 1
+}
+MO_USE_FIND=1 scan_purge_targets "$root" "$root/result" || exit 1
+[[ "$(cat "$TRACE")" == "$root/normal/node_modules" ]] || { cat "$TRACE"; exit 1; }
+mkdir -p "$root/mock"
+cat > "$root/mock/fd" <<'STUB'
+#!/bin/bash
+[[ " $* " == *" --print0 "* ]] || exit 9
+if [[ " $* " == *" --type d "* ]]; then
+    printf "%s\0" "$FIX/bad"$'\n'"/node_modules" "$FIX/fd-only/node_modules"
+fi
+echo called >> "$FIX/calls"
+STUB
+chmod +x "$root/mock/fd"
+export FIX="$root" PATH="$root/mock:$PATH"
+: > "$TRACE"
+MO_USE_FIND=0 scan_purge_targets "$root" "$root/result" || exit 1
+[[ "$(cat "$TRACE")" == "$root/fd-only/node_modules" && -s "$root/calls" ]] || exit 1
+: > "$TRACE"
+cat > "$root/mock/stat" <<'STUB'
+#!/bin/bash
+if [[ "$*" == *".walk" ]]; then exit 143; fi
+exec /usr/bin/stat "$@"
+STUB
+chmod +x "$root/mock/stat"
+rc=0
+STAT_BSD="$root/mock/stat" MO_USE_FIND=0 scan_purge_targets "$root" "$root/result" || rc=$?
+[[ "$rc" == 143 && ! -s "$TRACE" && ! -s "$root/result" ]] || { echo "status $rc"; exit 1; }
+MO_USE_FIND=1 scan_purge_targets "$root/bad"$'\n' "$root/result"
+[[ ! -s "$TRACE" && ! -s "$root/result" ]]
+EOF
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}

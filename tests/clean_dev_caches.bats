@@ -708,6 +708,92 @@ EOF
     [[ "$output" == *"PRUNE_V10"* ]] || return 1
 }
 
+@test "clean_pnpm_stores discovers pnpm 11+ package-manager-store binaries newest-first and skips unusable ones (#2450)" {
+    local pms_old="$HOME/Library/pnpm/package-manager-store/v11/links/@pnpm/exe/10.34.5/hash1/bin"
+    local pms_new="$HOME/Library/pnpm/package-manager-store/v11/links/@pnpm/exe/10.34.10/hash2/bin"
+    local pms_bad="$HOME/custom-pnpm-home/package-manager-store/v11/links/@pnpm/exe/9.15.0/hash3/bin"
+    mkdir -p "$HOME/bin" "$pms_old" "$pms_new" "$pms_bad"
+
+    cat > "$HOME/bin/pnpm" <<'SCRIPT'
+#!/bin/bash
+if [[ "${1:-}" == "store" && "${2:-}" == "path" ]]; then
+    echo "$HOME/Library/pnpm/store/v11"
+    exit 0
+fi
+if [[ "${1:-}" == "store" && "${2:-}" == "prune" ]]; then
+    echo "PRUNE_V11"
+    exit 0
+fi
+exit 2
+SCRIPT
+    chmod +x "$HOME/bin/pnpm"
+
+    cat > "$pms_old/pnpm" <<'SCRIPT'
+#!/bin/bash
+if [[ "${1:-}" == "store" && "${2:-}" == "path" ]]; then
+    echo "$HOME/Library/pnpm/store/v10"
+    exit 0
+fi
+if [[ "${1:-}" == "store" && "${2:-}" == "prune" ]]; then
+    echo "PRUNE_V10_OLD"
+    exit 0
+fi
+exit 2
+SCRIPT
+    chmod +x "$pms_old/pnpm"
+
+    cat > "$pms_new/pnpm" <<'SCRIPT'
+#!/bin/bash
+if [[ "${1:-}" == "store" && "${2:-}" == "path" ]]; then
+    echo "$HOME/Library/pnpm/store/v10"
+    exit 0
+fi
+if [[ "${1:-}" == "store" && "${2:-}" == "prune" ]]; then
+    echo "PRUNE_V10_NEW"
+    exit 0
+fi
+exit 2
+SCRIPT
+    chmod +x "$pms_new/pnpm"
+
+    # Simulate an unusable binary (e.g. EPERM on store path) in PNPM_HOME.
+    cat > "$pms_bad/pnpm" <<'SCRIPT'
+#!/bin/bash
+exit 1
+SCRIPT
+    chmod +x "$pms_bad/pnpm"
+
+    run env HOME="$HOME" PNPM_HOME="$HOME/custom-pnpm-home" PATH="$HOME/bin:/usr/bin:/bin" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+run_with_timeout() { shift; "$@"; }
+pgrep() { return 1; }
+is_path_whitelisted() { return 1; }
+export -f pgrep
+clean_tool_cache() {
+    local description="$1"
+    local cache_path="$2"
+    shift 2
+    echo "CACHE:$description|$cache_path"
+    "$@"
+}
+clean_pnpm_stores
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"PRUNE_V11"* ]] || return 1
+    [[ "$output" == *"PRUNE_V10_NEW"* ]] || return 1
+    [[ "$output" != *"PRUNE_V10_OLD"* ]] || return 1
+}
+
 @test "clean_pnpm_stores finds a standalone pnpm that PATH does not carry" {
     # The standalone installer puts pnpm in ~/Library/pnpm and only the
     # user's shell profile adds it to PATH, so a scheduled or agent run of
@@ -2975,6 +3061,7 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/dev.sh"
+pgrep() { return 1; }
 safe_clean() { echo "$2|$1"; }
 clean_tool_cache() { :; }
 note_activity() { :; }
@@ -4751,22 +4838,24 @@ source "$PROJECT_ROOT/lib/clean/caches.sh"
 start_inline_spinner() { :; }
 stop_inline_spinner() { :; }
 create_temp_file() { mktemp; }
-safe_clean() { echo "$2|$1"; }
-safe_clean_guarded() { shift; safe_clean "$@"; }
+safe_clean() { :; }
+safe_clean_guarded() { shift; printf '%s|' "$@"; }
 DRY_RUN=false
 clean_project_caches
 EOF
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Flutter build cache (.dart_tool)"* ]] || return 1
-    [[ "$output" == *"Flutter build cache (build/)"* ]]
+    [[ "$output" == *"$HOME/Code/flutter_app/.dart_tool|$HOME/Code/flutter_app/build|Flutter build cache · flutter_app|"* ]] || { echo "$output"; return 1; }
 }
 
 @test "project cache processing stops after a Python size timeout" {
-    local python_root="$HOME/Code/A"
-    local next_root="$HOME/Code/B"
-    mkdir -p "$python_root/__pycache__" "$next_root/.next/cache"
-    touch "$python_root/__pycache__/module.pyc" "$next_root/.next/cache/output"
+    local project
+    for project in B C; do
+        mkdir -p "$HOME/Code/$project/__pycache__"
+        touch "$HOME/Code/$project/__pycache__/module.pyc"
+    done
+    mkdir -p "$HOME/Code/A/.next/cache"
+    touch "$HOME/Code/A/.next/cache/output"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
         MOLE_CURRENT_COMMAND=clean MOLE_CLEAN_CANCEL_STATUS=0 \
@@ -4775,10 +4864,16 @@ set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/caches.sh"
 matches_file=$(mktemp)
-printf '%s\t%s\n' "$HOME/Code/A" "$HOME/Code/A/__pycache__" > "$matches_file"
-printf '%s\t%s\n' "$HOME/Code/B" "$HOME/Code/B/.next" >> "$matches_file"
-get_path_size_kb() { return 124; }
-safe_clean() { echo "UNEXPECTED_CONTINUATION:$2|$1"; }
+printf '%s\t%s\n' "$HOME/Code/A" "$HOME/Code/A/.next" > "$matches_file"
+for project in B C; do
+    printf '%s\t%s\n' "$HOME/Code/$project" "$HOME/Code/$project/__pycache__" >> "$matches_file"
+done
+get_path_size_kb() {
+    [[ "$1" != "$HOME/Code/B/"* ]] || return 124
+    echo 1
+}
+safe_clean() { :; }
+safe_clean_guarded() { echo "CLEANED:$2"; }
 safe_remove() { echo "UNEXPECTED_DELETE:$1"; }
 
 set +e
@@ -4792,7 +4887,8 @@ EOF
 
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"RC=124 CANCEL=124"* ]] || return 1
-    [[ "$output" != *"UNEXPECTED_CONTINUATION"* ]] || return 1
+    # The Next.js cache found before it is already cleaned (#2506).
+    [[ "$output" == *"CLEANED:$HOME/Code/A/.next/cache/output"* ]] || return 1
     [[ "$output" != *"UNEXPECTED_DELETE"* ]]
 }
 
@@ -6074,8 +6170,8 @@ EOF
     grep -qx 'BUN:--version' "$trace"
 }
 
-@test "clean_dev_python checks pip3 version under the quick-detect timeout" {
-    local trace="$HOME/pip3-version.trace"
+@test "clean_dev_python checks pip3 cache dir once under the quick-detect timeout" {
+    local trace="$HOME/pip3-cache-dir.trace"
     : > "$trace"
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TRACE="$trace" MOLE_TIMEOUT_QUICK_DETECT_SEC=15 \
         /bin/bash --noprofile --norc <<'EOF'
@@ -6083,15 +6179,16 @@ set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/dev.sh"
 DRY_RUN=false
-clean_tool_cache() { :; }
+clean_tool_cache() { printf 'CLEAN:%s:%s\n' "$1" "$2" >> "$TRACE"; }
 safe_clean() { :; }
 clean_uv_cache() { return 0; }
 clean_pyinstaller_bincache() { return 0; }
 clean_conda_metadata_caches() { return 0; }
 run_with_timeout() { printf 'TIMEOUT:%s:%s\n' "$1" "${*:2}" >> "$TRACE"; shift; "$@"; }
 pip3() {
-    if [[ "$1" == "--version" ]]; then
-        printf 'PIP3:%s\n' "$*" >> "$TRACE"
+    printf 'PIP3:%s\n' "$*" >> "$TRACE"
+    if [[ "$*" == "cache dir" ]]; then
+        printf '%s/pip-cache\n' "$HOME"
         return 0
     fi
     return 1
@@ -6100,8 +6197,41 @@ export -f pip3
 clean_dev_python
 EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-    grep -qx 'TIMEOUT:15:pip3 --version' "$trace" || { cat "$trace"; return 1; }
-    grep -qx 'PIP3:--version' "$trace"
+    grep -qx 'TIMEOUT:15:pip3 cache dir' "$trace" || { cat "$trace"; return 1; }
+    grep -qx 'PIP3:cache dir' "$trace" || { cat "$trace"; return 1; }
+    ! grep -q 'PIP3:--version' "$trace" || { cat "$trace"; return 1; }
+    grep -qx "CLEAN:pip cache:$HOME/pip-cache" "$trace"
+}
+
+@test "clean_conda_metadata_caches probes conda info --json once without --version" {
+    local trace="$HOME/conda-single-spawn.trace"
+    : > "$trace"
+    mkdir -p "$HOME/conda-pkgs"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TRACE="$trace" MOLE_TIMEOUT_QUICK_DETECT_SEC=15 \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+DRY_RUN=false
+WHITELIST_PATTERNS=()
+clean_tool_cache() { printf 'CLEAN:%s:%s\n' "$1" "$2" >> "$TRACE"; }
+run_with_timeout() { printf 'TIMEOUT:%s:%s\n' "$1" "${*:2}" >> "$TRACE"; shift; "$@"; }
+conda() {
+    printf 'CONDA:%s\n' "$*" >> "$TRACE"
+    if [[ "$*" == "info --json" ]]; then
+        printf '{"pkgs_dirs":["%s/conda-pkgs"]}\n' "$HOME"
+        return 0
+    fi
+    return 1
+}
+export -f conda
+clean_conda_metadata_caches
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -qx 'TIMEOUT:15:conda info --json' "$trace" || { cat "$trace"; return 1; }
+    grep -qx 'CONDA:info --json' "$trace" || { cat "$trace"; return 1; }
+    ! grep -q 'CONDA:--version' "$trace" || { cat "$trace"; return 1; }
+    grep -qx "CLEAN:conda index/tarball/log caches:$HOME/conda-pkgs" "$trace"
 }
 
 
@@ -6885,4 +7015,46 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     [[ "$output" == *"local=0 remote=1 local=0 fail=2 interrupted=130 "* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"CALLS=5"* ]] || { echo "$output"; return 1; }
+}
+
+@test "Corepack and mise off PATH keep busy or unknown caches and allow idle cleanup" {
+    run env HOME="$BATS_TEST_TMPDIR" PROJECT_ROOT="$PROJECT_ROOT" PATH=/usr/bin:/bin COREPACK_HOME="" MISE_CACHE_DIR="" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+mkdir -p "$HOME/.cache/node/corepack/v1" "$HOME/Library/Caches/mise/item"
+safe_clean() { echo "SINK:$state:$1"; }
+note_activity() { :; }
+pgrep() {
+    case "$state" in
+        busy)
+            if [[ "$1" == -x ]]; then
+                [[ mise =~ ^($2)$ ]]
+            else
+                [[ "node /opt/tools/corepack/dist/pnpm.js install" =~ $2 ]]
+            fi ;;
+        unknown) return 2 ;;
+        idle) return 1 ;;
+    esac
+}
+for state in busy unknown idle; do
+    clean_corepack_cache
+    clean_dev_mise
+done
+EOF
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" != *"SINK:busy:"* ]] || return 1
+    [[ "$output" != *"SINK:unknown:"* ]] || return 1
+    [[ "$output" == *"SINK:idle:$BATS_TEST_TMPDIR/.cache/node/corepack/v1"* ]] || return 1
+    [[ "$output" == *"SINK:idle:$BATS_TEST_TMPDIR/Library/Caches/mise/item"* ]]
+}
+
+@test "shared stubs block host cache tools in child shells" {
+    local tool
+    for tool in lsof pip3 uv docker; do
+        [ "$(type -P "$tool")" = "$BATS_FILE_TMPDIR/mole-unstubbed-bin/$tool" ]
+        run /bin/bash --noprofile --norc -c 'exec "$1" --version' _ "$tool"
+        [ "$status" -eq 97 ]
+        [ "$output" = "UNSTUBBED $tool --version" ]
+    done
 }

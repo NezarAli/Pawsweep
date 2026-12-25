@@ -359,6 +359,51 @@ BASH
     [ "$status" -eq 0 ]
 }
 
+@test "bounded deletion history parses only the suffix of each well-formed log" {
+    local audit_log="$HOME/Library/Logs/mole/deletions.log"
+    local i
+    for ((i = 1; i <= 100; i++)); do
+        printf 't%s\ttrash\t1\tok\tp%s\n' "$i" "$i"
+    done > "$audit_log.old"
+    printf 't101\ttrash\t1\tok\tp101' > "$audit_log"
+
+    run env PROJECT_ROOT="$PROJECT_ROOT" AUDIT_LOG="$audit_log" /bin/bash --noprofile --norc <<'BASH'
+source "$PROJECT_ROOT/lib/core/history.sh"
+# Count shell reads instead of timing the host.
+reads=0
+read() {
+    reads=$((reads + 1))
+    builtin read "$@"
+}
+history_load_deletions "$AUDIT_LOG" 3
+printf '%s\n' "${HISTORY_DELETE_PATHS[*]}" "$reads"
+BASH
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "p99 p100 p101" ]
+    [ "${lines[1]}" -ge 3 ]
+    [ "${lines[1]}" -le 8 ]
+}
+
+@test "bounded deletion history retries both logs on a blank suffix row or failed tail" {
+    local audit_log="$HOME/Library/Logs/mole/deletions.log"
+    printf 't1\ttrash\t1\tok\told\n' > "$audit_log.old"
+    printf 't2\ttrash\t2\tok\tfirst\nt3\ttrash\t3\tok\tlast\n\n' > "$audit_log"
+
+    run env PROJECT_ROOT="$PROJECT_ROOT" AUDIT_LOG="$audit_log" /bin/bash --noprofile --norc <<'BASH'
+source "$PROJECT_ROOT/lib/core/history.sh"
+history_load_deletions "$AUDIT_LOG" 2
+[[ "${HISTORY_DELETE_PATHS[*]}" == "first last" ]] || exit 1
+
+tail() {
+    printf 't4\ttrash\t4\tok\tpartial\n'
+    return 1
+}
+history_load_deletions "$AUDIT_LOG" 3
+[[ "${HISTORY_DELETE_PATHS[*]}" == "old first last" ]]
+BASH
+    [ "$status" -eq 0 ]
+}
+
 @test "mo history --json escapes unusual path characters" {
     : > "$HOME/Library/Logs/mole/operations.log"
     weird_path=$'/tmp/unicode-\xe9\x9b\xaa-quote"slash\\tab\tbackspace\bformfeed\fend'
@@ -1209,5 +1254,39 @@ assert uninstall["actions"]["trashed"] == 1, uninstall
 assert uninstall["actions"]["removed"] == 2, uninstall
 assert uninstall["operation_count"] == 3, uninstall
 assert sessions[0]["actions"]["removed"] == 1, sessions[0]
+'
+}
+
+@test "mo history starts on system Bash with the Japanese EUC-JP locale" {
+    /usr/bin/locale -a | /usr/bin/grep -Fx ja_JP.eucJP >/dev/null || skip "ja_JP.eucJP not installed"
+    run env LC_ALL=ja_JP.eucJP NO_COLOR=1 MOLE_TEST_NO_AUTH=1 /bin/bash "$PROJECT_ROOT/mole" history --json
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    printf '%s\n' "$output" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["sessions"]==[] and d["deletions"]==[]'
+}
+
+@test "rotated legacy session times and deletion status escape only in text" {
+    local logs="$HOME/Library/Logs/mole"
+    {
+        printf '# ========== clean session started at start\033[2J ==========\n'
+        printf '# ========== clean session ended at end\rhidden, 1 items, 4KB ==========\n'
+    } > "$logs/operations.log.old"
+    printf 'then\ttrash\t4\tok\007alert\t/tmp/archive\n' > "$logs/deletions.log.old"
+
+    run "$PROJECT_ROOT/mole" history
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'start\x1b[2J, 1 items, 4KB'* ]] || return 1
+    [[ "$output" == *'ended end\rhidden'* ]] || return 1
+    [[ "$output" == *'ok\x07alert'*'/tmp/archive'* ]] || return 1
+
+    run "$PROJECT_ROOT/mole" history --json
+    [ "$status" -eq 0 ]
+    printf '%s\n' "$output" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+session, = data["sessions"]
+entry, = data["deletions"]
+assert session["started_at"] == "start\x1b[2J"
+assert session["ended_at"] == "end\rhidden"
+assert entry["status"] == "ok\x07alert"
 '
 }

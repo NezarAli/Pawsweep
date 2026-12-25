@@ -2,12 +2,43 @@
 
 One entry per run of `.claude/skills/weekly-audit`, newest first, covering Mole CLI (macOS) on `main`, Mole CLI (Windows) on `windows` and, since 2026-11-10, Mole CLI (Linux) on `linux`. The next run reads the newest entry for its commit window (`Next window from`), for the items it must not report again (`Decided, do not re-report`), and rechecks `Open` first. Facts here are a run record; lasting invariants live in `AGENTS.md` on each branch.
 
+## 2026-12-22 Pre-release review of main since V1.77.0
+
+- Frozen sources: main `9d1a298f`, then `5d7f6d2a` (PR #2642), which merged during the run and was read and compared on its own. The windows and linux branches were read only for the SYNC rows, not audited. Read-only passes: cleanup, purge and core; uninstall, optimize and install; the Go TUIs; guidance and ledgers. A separate agent reviewed the fix diff without the first passes' conclusions and found nothing to change.
+- Landed: `b18c02ad` (uninstall), `983916d6` (optimize), `40a59c86` (mise and owner probe), `1747a16d` (proxy host), plus this commit (rules, incidents, SYNC).
+- Verification: each fix has a case that fails on `9d1a298f`. On the merged tree `check.sh --no-format` and `go test -race ./cmd/...` exit 0, and the nine timing-sensitive Bats files pass 577 of 577. The other Bats files passed 3,012 of 3,012 in two groups before #2642, a Go-only change, was merged in. One timing case (`safe_sudo_remove bounds a stalled external sudo rm`) failed once under load and passed in the rerun of its whole group. #2642 was compared with the previous binaries on one Mac: same `status --json` keys, same `analyze --json` output for `lib/`.
+- Next window from: main this entry's commit; windows and linux keep the 2026-12-12 bases.
+
+| Item | Disposition | Evidence |
+| --- | --- | --- |
+| Uninstall preselected another product's folder when only the domain word of the bundle id matched the vendor folder (`9d3e44b0`, unreleased) | Fixed | `a domain-only vendor folder match never takes another product by the bundle id's last word` |
+| Optimize reported all shared file lists healthy while skipping a corrupt protected one (`05e0458f`, unreleased) | Fixed | `shared file list repair never calls a corrupt protected list healthy` |
+| The generic cache sweep took the mise cache ahead of its process guard; a failed process-table filter read as idle | Fixed | I-274; `a failed process table conversion or search is unknown, never an idle owner` |
+| Part of a proxy password shown as the host | Fixed | I-275 |
+| 24 fixes since V1.77.0 without an incident row | Fixed | I-250 to I-273 |
+| SYNC rows calling released work unreleased, or naming tests that do not exist | Fixed | Tag ancestry checked per commit |
+
+### Decided, do not re-report
+
+- The 2026-12-12 list still holds.
+- An `.app` without `Info.plist` that has open links makes the app-leftover pass skip entirely (`264de888`): an owner that cannot be read keeps the data.
+- One Old Downloads folder that times out makes the whole row unavailable (`6a0f018e`) instead of showing a partial number as complete.
+- An app path argument that differs in case or Unicode form is refused; the refusal deletes nothing.
+- A proxy URL that writes its userinfo separator as `%40` is malformed input.
+
+### Open
+
+- `_uninstall_lproj_candidates` in `bin/uninstall.sh` has no caller; removing it waits for the maintainer.
+- Rule volume: AGENTS.md plus `.claude/rules` is about 258,700 bytes, over the 251,000 trigger. Not compressed right before a release; run `references/rule-compression.md` after it.
+- The risk breaker is on: 29 incident rows in seven days. The maintainer reads those fixes before the tag.
+- Not run: `scripts/e2e_macos.py` on the test Mac, a real uninstall, sudo or `mo update`, `e81cdd14` on a payload owned wholly by root, an Intel Mac, macOS 12, the TUIs in a real terminal, and `mo status` with a connected Bluetooth device after #2642.
+
 ## 2026-12-12 Pre-release review of main and linux
 
 - Frozen sources: main `afafcd2b` (162 commits, 189 files since `V1.76.0`; the 51 after `a2ac28a5` were this run's window, the rest was audited on 2026-12-08), linux `0658f64d` (15 commits, 41 files since `V0.9.0-linux`), windows `3b0716bc`, which is the `V1.48.0-windows` release commit with nothing after it and was not audited. Five read-only passes: macOS deletion safety, the Go TUIs, the Linux window, Shell portability with performance and over-design, and stale guidance with codification. The main session reran the launcher fixture (`find_app_files` for Steam, Epic, GOG, Battle.net, Parallels, UTM, Ollama, LM Studio) and the owner-command check (12 `clean_tool_cache` callers, all under `run_with_timeout`). A sixth agent reviewed the code diff without the first passes' conclusions and found nothing to change.
 - Landed: main `30d10f8e` (analyze Back and file error), `04a94b20` (gosec G602), `64ca28f3` (sudo symlink SKIPPED row), `e889a425` (uninstall forks), `8a3de38e` (incidents, SYNC, rules), plus this entry; linux `c4983c6a` (port of `30d10f8e`) and `515a3b92` (SYNC and ledger).
 - Verification: main `check.sh --no-format` exit 0 with golangci-lint 2.16.0, `go test ./cmd/...` and `-race` pass, full `scripts/test.sh` exit 0 with `2910 tests, 0 failures`. linux: `test.yml` by `workflow_dispatch` on a scratch branch at `515a3b92`, `arch` and `aarch64` both success, then pushed and the branch deleted; no local Linux run. `./scripts/check.sh --format` with the local shfmt 3.15.0 rewrites five untouched files that CI's 3.13.1 accepts as they are; those rewrites were discarded.
-- Next window from: main this entry's commit, windows `3b0716bc`, linux `515a3b92`.
+- Next window from: main this entry's commit, windows `3b0716bc`, linux `8885b00e`.
 
 | Item | Disposition | Evidence |
 | --- | --- | --- |
@@ -29,14 +60,17 @@ Checked and fine: the Bubble Tea v2 migration (key names, exits, no v1 API left,
 - `_uninstall_print_selected_summary` forks about 12 times per row; the Matched and Selected lists are a few rows long.
 - `uninstall_normalize_size_display_into` writes a size of `-n` or `-e` literally where `echo` printed nothing; sizes are formatted values.
 
+### Released the same day
+
+- `V0.10.0-linux` (Strict) from `fde47187`, with tw93/Mole#2395 merged as `2024671a`. Validation and Secrets green on the tagged commit; both archives match `SHA256SUMS.txt`, carry VERSION 0.10.0, the tag's `install.sh` and static ELF binaries for their architecture; published with `--latest=false`. No install or `mo update` run on a Linux host.
+- `V1.77.0` (Precise) from `93c4541f`, after the README sample update (`2587e450`, maintainer's yes). Check, Validation, CodeQL, Nix and Secrets green on the tagged commit; `check.sh --no-format` exit 0; the full suite failed one case (`mo purge skips whitelisted project artifacts (#1427)`) at a load average of 27 while release builds ran beside it, the case then passed with all 148 purge cases alone and the whole suite exited 0 on the rerun; release builds with go1.26.10 at macOS 12.0. `scripts/e2e_macos.py` 9 of 9 on the M2 (run `20261212-195209`, 23 smoke commands) with the arm64 release binaries, since that Mac has no Go; the first full run failed the Analyze delete step because Bubble Tea v2 no longer writes the filter line whole, fixed in the script by `494ace0f`. The release lookup was rate limited there, so the public IINA release JSON was fetched on the M5 and served by a stand-in `gh`. All seven public assets verified: checksums, attestations tied to the tag, commit and `release.yml`, archive members byte-identical to the raw binaries, architecture, minimum macOS 12.0, native Analyze and Status smoke. An isolated script install of V1.76.0 updated to 1.77.0, kept `CHANNEL=stable`, matched both release binaries and all 56 installed shell files to the tag, and a second update reported the current version. Homebrew core PR 331750 was opened by the workflow and merged on 2026-12-12. Not done: the mole.fit skill copy, the `dsh-mole` npm publish and the SkillHub upload for skill 0.1.11.
+
 ### Open
 
 - Linux: `measureFoldedDirectory` (`fd0c19e2`) sizes with `du` and then walks the same tree to count names, by design, since `du` cannot tell a hardlink from a file. A count that times out marks the row partial and keeps the parent listing out of the cache. Cost by reading only; measure `du` against the count walk on a large `node_modules` on a Linux host before changing it.
-- Linux: `mo analyze <path> --json` ignores the flag and opens the TUI; contributor PR #2395 refuses the extra argument and waits for the maintainer's merge.
 - Linux: the audit-log mode and symlink check of #2305 and the inherited noclobber fix are Pending rows in its SYNC.md; Windows is Pending for the five shared changes in main SYNC.md's 2026-12-12 section.
-- The `mo status` sample in all 11 README copies shows the card layout from before V1.76.0; user-facing copy, waiting for the maintainer's yes.
-- The risk breaker is still on (47 incident rows in seven days, 34 of them `review`); the maintainer reads the listed fixes before the release.
-- Eight contributor PRs opened on 2026-12-12 (#2391 to #2398), four of them in `cmd/analyze/cache.go`, are not in this audit.
+- The risk breaker is still on (62 incident rows in seven days at the release commit). The maintainer was told and asked for the release without reading each listed fix (2026-12-12).
+- Seven contributor PRs opened on 2026-12-12 (#2391 to #2394 and #2396 to #2398), four of them in `cmd/analyze/cache.go`, are not in this audit and wait for the next release.
 - Rule volume: AGENTS.md plus `.claude/rules` 247,532 bytes against the 251,000 trigger (AGENTS.md 29,679); SYNC.md 97,789 bytes.
 - Not driven in a real terminal this run: the analyze TUI under kitty keyboard mode, resize and Ctrl+C during a scan; `mo status` on an Intel Mac and with several Bluetooth batteries.
 

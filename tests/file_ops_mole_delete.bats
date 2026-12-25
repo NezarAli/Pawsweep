@@ -34,8 +34,10 @@ source "$PROJECT_ROOT/lib/core/common.sh"
 EOF
 }
 
+# Every step runs under the deadline, so it leaves room for the ones that must
+# finish on a busy machine; the stall outlasts it by far.
 run_privileged_trash_deadline_fixture() {
-    run env PROJECT_ROOT="$PROJECT_ROOT" STALL_AT="$1" MOLE_TIMEOUT_DISK_VERIFY_SEC=1 /bin/bash --noprofile --norc <<'EOF'
+    run env PROJECT_ROOT="$PROJECT_ROOT" STALL_AT="$1" MOLE_TIMEOUT_DISK_VERIFY_SEC=3 /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 export HOME="$SANDBOX/home"
 mkdir -p "$HOME/.Trash" "$SANDBOX/bin" "$SANDBOX/victim" "$SANDBOX/stage"
@@ -52,7 +54,7 @@ for arg in "$@"; do
     case "$arg" in /*) [[ "$arg" == "$SANDBOX/"* ]] || exit 98 ;; esac
 done
 printf '%s %s\n' "$command_name" "$*" >> "$SANDBOX/sudo-trace"
-stall() { /usr/bin/perl -e '$SIG{TERM} = "IGNORE"; sleep 5;'; }
+stall() { /usr/bin/perl -e '$SIG{TERM} = "IGNORE"; sleep 7;'; }
 case "$command_name" in
     /bin/mv)
         [[ "$STALL_AT" == stage-before ]] && stall
@@ -75,7 +77,7 @@ cat > "$SANDBOX/bin/mv" <<'MOCK'
 [[ "$1" == -n && "$2" == "$SANDBOX/stage/item" && "$3" == "$HOME/.Trash/victim" ]] || exit 97
 printf 'final\n' >> "$SANDBOX/final-trace"
 if [[ "$STALL_AT" == final ]]; then
-    /usr/bin/perl -e '$SIG{TERM} = "IGNORE"; sleep 5;'
+    /usr/bin/perl -e '$SIG{TERM} = "IGNORE"; sleep 7;'
 fi
 exec /bin/mv "$@"
 MOCK
@@ -539,6 +541,52 @@ EOF
     [[ -f "$stage/item/data.txt" ]] || return 1
     [[ "$(grep -c "/bin/rm -rf $stage" "$trace" 2> /dev/null || true)" -eq 0 ]] || return 1
     [[ "$(grep -c "/bin/mv $stage/item $victim" "$trace" 2> /dev/null || true)" -eq 0 ]]
+}
+
+@test "sudo Trash falls back to staging directory chown when payload chown returns EPERM (#2505)" {
+    local victim="$SANDBOX/QianwenIME.app"
+    local fake_home="$SANDBOX/home"
+    local stage="$SANDBOX/stage-ime-eperm"
+    local trace="$SANDBOX/ime-eperm-sudo.log"
+
+    mkdir -p "$fake_home" "$victim/Contents"
+    printf 'ime' > "$victim/Contents/Info.plist"
+    # shellcheck disable=SC2016 # The executable resolves only sandbox paths at runtime.
+    mole_test_fake_command sudo '
+[[ "${1:-}" == -n ]] && shift
+command_name="$1"
+shift
+for arg in "$@"; do
+    case "$arg" in /*) [[ "$arg" == "$SANDBOX/"* ]] || exit 97 ;; esac
+done
+printf "%s %s\n" "$command_name" "$*" >> "$SANDBOX/ime-eperm-sudo.log"
+if [[ "$command_name" == "/usr/sbin/chown" && "${1:-}" == "-Rhx" ]]; then
+    echo "chown: Operation not permitted" >&2
+    exit 1
+fi
+"$command_name" "$@"'
+
+    run /bin/bash --noprofile --norc <<EOF
+$(prelude)
+unset MOLE_TEST_TRASH_DIR
+unset MOLE_TEST_NO_AUTH
+export MOLE_DELETE_MODE=trash
+export HOME="$fake_home"
+_mole_privileged_path_has_mutable_ancestor() { return 1; }
+_mole_create_privileged_trash_stage() {
+    mkdir -p "$stage"
+    printf '%s\n' "$stage"
+}
+mole_delete "$victim" true
+EOF
+
+    [ "$status" -eq 0 ]
+    [[ ! -e "$victim" ]] || return 1
+    [[ -f "$fake_home/.Trash/QianwenIME.app/Contents/Info.plist" ]] || return 1
+    [[ ! -d "$stage" ]] || return 1
+    [[ "$(grep -c '^/usr/sbin/chown -Rhx ' "$trace" 2> /dev/null || true)" -eq 1 ]] || return 1
+    [[ "$(grep -c "^/usr/sbin/chown [0-9]*:[0-9]* $stage\$" "$trace" 2> /dev/null || true)" -eq 1 ]] || return 1
+    [[ "$(grep -c "^/bin/rmdir $stage\$" "$trace" 2> /dev/null || true)" -eq 1 ]] || return 1
 }
 
 @test "privileged Trash staging never uses world-writable Library Caches" {
@@ -1130,6 +1178,27 @@ EOF
     local oplog="$oplog_home/Library/Logs/mole/operations.log"
     grep -Fq "] [uninstall] SKIPPED $victim (protected)" "$oplog" || { cat "$oplog"; return 1; }
     grep -Fq "] [clean] SKIPPED $victim (protected)" "$oplog" || { cat "$oplog"; return 1; }
+}
+
+@test "a read-only log directory reports only the audit warning during preview" {
+    local preview_home="$SANDBOX/preview-home"
+    local logs="$preview_home/Library/Logs/mole"
+    mkdir -p "$logs"
+    chmod 0500 "$logs"
+
+    run env HOME="$preview_home" MOLE_DRY_RUN=1 MO_NO_OPLOG=0 /bin/bash --noprofile --norc <<EOF
+$(prelude)
+log_operation_session_start clean
+log_operation clean SKIPPED /tmp/preview
+log_operation_session_end clean 0 0
+EOF
+
+    chmod 0700 "$logs"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "${#lines[@]}" -eq 1 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"audit log unavailable"*"operations.log"* ]] || return 1
+    [ ! -e "$logs/mole.log" ]
+    [ ! -e "$logs/operations.log" ]
 }
 
 @test "an unwritable operations.log warns once instead of failing silently" {
@@ -1936,6 +2005,57 @@ fi
 [[ -z "$_MOLE_PATH_SNAPSHOT_PARENT" && -z "$_MOLE_PATH_SNAPSHOT_PARENT_ID" && -z "$_MOLE_PATH_SNAPSHOT_TARGET_ID" ]] || exit 1
 EOF
     [ "$status" -eq 0 ]
+}
+
+@test "mole_delete refuses directory swaps at the end of sizing before sink dispatch" {
+    local kind victim
+    for kind in unchanged symlink directory; do
+        victim="$SANDBOX/$kind"
+        mkdir "$victim" || return 1
+        printf 'original\n' > "$victim/data" || return 1
+
+        run /bin/bash --noprofile --norc -s -- "$PROJECT_ROOT" "$victim" "$kind" <<'EOF'
+set -euo pipefail
+source "$1/lib/core/common.sh"
+victim=$2
+kind=$3
+expected=$(mole_deletion_identity "$victim")
+get_path_size_kb() {
+    printf '17\n'
+    [[ "$kind" != unchanged ]] || return 0
+    mv "$1" "$1.original" || return 1
+    if [[ "$kind" == symlink ]]; then
+        ln -s "$1.original" "$1"
+    else
+        mkdir "$1" || return 1
+        printf 'replacement\n' > "$1/data" || return 1
+        # Keep the timestamp identical so only the inode distinguishes the directories.
+        touch -r "$1.original" "$1"
+    fi
+}
+safe_remove() { echo directory >> "$victim.sinks"; }
+safe_remove_symlink() { echo symlink >> "$victim.sinks"; }
+_mole_move_to_trash() { echo trash >> "$victim.sinks"; }
+
+export MOLE_DELETE_MODE=permanent
+mole_delete "$victim" false "$expected"
+EOF
+        if [[ "$kind" == unchanged ]]; then
+            [ "$status" -eq 0 ] || return 1
+            [ "$(cat "$victim.sinks")" = directory ] || return 1
+            continue
+        fi
+        [ "$status" -eq 1 ] || return 1
+        grep -Fq $'\tpermanent\t17\tidentity-changed\t'"$victim" "$MOLE_DELETE_LOG" || return 1
+        [ ! -e "$victim.sinks" ] || return 1
+        [ "$(cat "$victim.original/data")" = original ] || return 1
+        if [[ "$kind" == symlink ]]; then
+            [ "$(readlink "$victim")" = "$victim.original" ] || return 1
+        else
+            [ ! -L "$victim" ] || return 1
+            [ "$(cat "$victim/data")" = replacement ] || return 1
+        fi
+    done
 }
 
 @test "mole_delete never binds a replacement installed during identity snapshot" {

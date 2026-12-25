@@ -292,7 +292,7 @@ PLIST
 cat > "$HOME/stub-bin/find" <<'SH'
 #!/bin/sh
 if [ "${1:-}" = "$HOME/Applications" ]; then
-    printf '%s\n' "$HOME/Applications/ProbeApp.app"
+    printf '%s\0' "$HOME/Applications/ProbeApp.app"
 fi
 exit 0
 SH
@@ -335,15 +335,15 @@ case "$root" in
 esac
 if [ "${1:-}" != "-maxdepth" ] ||
     [ "${2:-}" != "3" ] ||
-    [ "${3:-}" != "-type" ] ||
-    [ "${4:-}" != "d" ] ||
-    [ "${5:-}" != "-iname" ] ||
-    [ "${6:-}" != "*.app" ]; then
+    [ "${3:-}" != "-iname" ] ||
+    [ "${4:-}" != "*.app" ] ||
+    [ "${5:-}" != "(" ] ||
+    [ "${6:-} ${7:-} ${8:-} ${9:-} ${10:-} ${11:-} ${12:-}" != "-type d -o -type l ) -print0" ]; then
     exit 64
 fi
 
 if [ "$root" = "$HOME/Applications" ]; then
-    printf '%s\n' "$HOME/Applications/Ordered.app"
+    printf '%s\0' "$HOME/Applications/Ordered.app"
 fi
 SH
 chmod +x "$stub_dir/find"
@@ -525,7 +525,7 @@ _assert_launch_agent_claims() {
     cat > "$agent_home/preamble.sh" <<'SH'
 run_with_timeout() {
     shift
-    case " $* " in *" /usr/bin/stat "*) return 124 ;; esac
+    case " $* " in *" /usr/bin/stat -f %N "*) return 124 ;; esac
     "$@"
 }
 SH
@@ -608,6 +608,15 @@ SH
     _write_launch_agent_fixture com.example.noderedirect "" "$bin/node" --redirect-warnings "$missing" "$opt/live.sh"
     _write_launch_agent_fixture com.example.fishout "" "$bin/fish" -o "$missing" "$opt/live.sh"
     _write_launch_agent_fixture com.example.npmcache "" "$bin/npm" --cache "$missing" run start
+    # macOS env accepts -iu as -i followed by -u and its operand.
+    _write_launch_agent_fixture com.example.envcluster "" /usr/bin/env -iu "$missing" "$bin/node" "$opt/live.sh"
+    _write_launch_agent_fixture com.example.envdash "" /usr/bin/env -- -S/env "$missing=1" /usr/bin/true
+    _write_launch_agent_fixture com.example.envassign "" /usr/bin/env NAME=value -S/env "$missing=1" /usr/bin/true
+    _write_launch_agent_fixture com.example.envdasheq "" /usr/bin/env -- -S=x /usr/bin/env "$missing=1" /usr/bin/true
+    _write_launch_agent_fixture com.example.envassigneq "" /usr/bin/env NAME=value -S=x /usr/bin/env "$missing=1" /usr/bin/true
+    _write_launch_agent_fixture com.example.envnested "" /usr/bin/env /usr/bin/env "$missing=1" /usr/bin/true
+    _write_launch_agent_fixture com.example.envunknown "" /usr/bin/env --argv0 "$missing" "$bin/node" "$opt/live.sh"
+    _write_launch_agent_fixture com.example.envsplitquote "" /usr/bin/env -S "'$missing" "$opt/live.sh"
     _write_launch_agent_fixture com.example.uvcache "" /usr/bin/env uv --cache-dir "$missing" run "$opt/live.sh"
     _write_launch_agent_fixture com.example.bashstdin "" "$bin/bash" -s "$missing"
     _write_launch_agent_fixture com.example.pythondash "" "$bin/python3" - "$missing"
@@ -662,10 +671,13 @@ SH
     _drop_case "$bin/java" -Xmx1g -Dkey=value -jar
     _drop_case "$bin/node" --no-warnings --max-old-space-size=64
     _drop_case /usr/bin/open -n -g -a
+    _drop_case /usr/bin/env -i --
 
     _scan_launch_agent_claims "$agent_home"
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-    _assert_launch_agent_claims "$output" keep com.example.noderedirect com.example.fishout \
+    _assert_launch_agent_claims "$output" keep com.example.envnested com.example.envdasheq com.example.envassigneq \
+        com.example.envdash com.example.envassign com.example.noderedirect com.example.fishout \
+        com.example.envcluster com.example.envunknown com.example.envsplitquote \
         com.example.npmcache com.example.uvcache com.example.bashstdin com.example.pythondash \
         com.example.perlcode com.example.pythonmodule com.example.pythonmodulearg \
         com.example.bashcluster com.example.openunknown com.example.openargs \
@@ -960,7 +972,7 @@ if [ "${1:-}" = "$HOME/Applications" ]; then
     exit 64
 fi
 if [ "${1:-}" = "/Applications" ]; then
-    printf '%s\n' "$HOME/Applications/Partial.app"
+    printf '%s\0' "$HOME/Applications/Partial.app"
 fi
 exit 0
 SH
@@ -1017,7 +1029,7 @@ mkdir -p "$stub_dir"
 cat > "$stub_dir/find" <<'SH'
 #!/bin/sh
 if [ "${1:-}" = "$HOME/Applications" ]; then
-    printf '%s\n' "$HOME/Applications/Broken.app"
+    printf '%s\0' "$HOME/Applications/Broken.app"
 fi
 exit 0
 SH
@@ -1077,7 +1089,7 @@ mkdir -p "$stub_dir"
 cat > "$stub_dir/find" <<'SH'
 #!/bin/sh
 if [ "${1:-}" = "$HOME/Applications" ]; then
-    printf '%s\n' "$HOME/Applications/$BAD_APP_NAME"
+    printf '%s\0' "$HOME/Applications/$BAD_APP_NAME"
 fi
 exit 0
 SH
@@ -3169,6 +3181,81 @@ EOF
     [[ "$output" == *"removed:"*"org.amnezia.awg.plist"* ]] || return 1
     [[ "$output" == *"bound:/"*":"*":"* ]] || return 1
     [[ "$output" != *"UNEXPECTED_LAUNCHCTL"* ]]
+}
+
+# OpenCore Legacy Patcher's .pkg puts the app in /Library/Application Support/
+# Dortania and only symlinks it into /Applications, so the installed-app scan
+# and Spotlight miss it and its privileged helper looked orphaned (#2459).
+_run_oclp_helper_sweep() {
+    mole_test_fake_command mdfind
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=0 \
+        DRY_RUN=false MOLE_DRY_RUN=0 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+scan_installed_apps() { : > "$1"; }
+
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { :; }
+should_protect_path() { return 1; }
+_privileged_helper_root_exists() { return 0; }
+# Spotlight and the installed-app scan miss the symlinked bundle, as in #2459.
+bundle_has_installed_app() { return 1; }
+_privileged_helper_is_developer_id_signed() { return 0; }
+mole_spotlight_answers_bundle_queries() { return 0; }
+
+tmp_dir="$(mktemp -d)"
+helper="$tmp_dir/com.dortania.opencore-legacy-patcher.privileged-helper"
+printf 'helper' > "$helper"
+
+_mole_materialize_bounded_sudo_find() {
+    if [[ "$3" == "/Library/PrivilegedHelperTools" ]]; then
+        printf '%s\0' "$helper" > "$1"
+    else
+        : > "$1"
+    fi
+}
+sudo() {
+    [[ "${1:-}" == "-n" ]] && shift
+    case "${1:-}" in
+        true) return 0 ;;
+        du) printf '4 %s\n' "$helper" ;;
+        launchctl)
+            printf 'UNEXPECTED_LAUNCHCTL:%s\n' "$*"
+            return 0
+            ;;
+        *) command "$@" ;;
+    esac
+}
+safe_sudo_remove() {
+    printf 'REMOVED:%s\n' "$1"
+    return 0
+}
+
+clean_orphaned_system_services
+EOF
+}
+
+@test "clean_orphaned_system_services keeps the OpenCore Legacy Patcher helper while the app is installed (#2459)" {
+    mkdir -p "$HOME/Applications/OpenCore-Patcher.app"
+    _run_oclp_helper_sweep
+    rm -rf "$HOME/Applications/OpenCore-Patcher.app"
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" != *"REMOVED:"* ]] || return 1
+    [[ "$output" != *"UNEXPECTED_LAUNCHCTL"* ]] || return 1
+    [[ "$output" != *"Orphaned services · cleaned"* ]]
+}
+
+@test "clean_orphaned_system_services still reclaims the OpenCore Legacy Patcher helper once the app is gone (#2459)" {
+    rm -rf "$HOME/Applications/OpenCore-Patcher.app"
+    _run_oclp_helper_sweep
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"REMOVED:"*"com.dortania.opencore-legacy-patcher.privileged-helper"* ]] || return 1
+    [[ "$output" == *"Orphaned services · cleaned 1"* ]]
 }
 
 @test "clean_orphaned_system_services adds the removed services to the run totals (#2045)" {
@@ -5362,4 +5449,204 @@ EOF
     # The per-candidate work runs under the "Checking" spinner, and the
     # result line prints only after that spinner stops.
     [[ "$order" == *"START:Checking orphaned system services...|SIZED|"*"STOP|PRINTED"* ]] || { echo "$order"; return 1; }
+}
+
+@test "scan_installed_apps keeps batch IDs aligned when an earlier plist appears mid-scan" {
+    run env HOME="$BATS_TEST_TMPDIR" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+
+# Fix discovery order and keep the host's applications out of the batch.
+mkdir -p "$HOME/bin" "$HOME/Applications/"{Alpha,Beta}.app/Contents
+cat > "$HOME/bin/find" <<'FIND'
+#!/bin/bash
+if [[ $1 == "$HOME/Applications" ]]; then
+    printf '%s\0' "$HOME/Applications/Alpha.app" "$HOME/Applications/Beta.app"
+fi
+FIND
+chmod +x "$HOME/bin/find"
+export PATH="$HOME/bin:$PATH"
+alpha="$HOME/Applications/Alpha.app/Contents/Info.plist"
+beta="$HOME/Applications/Beta.app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.example.beta" "$beta" >/dev/null
+_mole_plutil_batch_extract_cfbundle_ids() {
+    [[ $# -eq 3 && $3 == "$beta" ]] || return 1
+    /usr/bin/plutil -extract CFBundleIdentifier raw "$beta" > "$1" || return 1
+    # Alpha finishes installing after only Beta was submitted.
+    /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.example.alpha" "$alpha" >/dev/null
+}
+scan_installed_apps "$HOME/cold"
+create_temp_dir() { return 1; }
+scan_installed_apps "$HOME/warm"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -Fxq "com.example.alpha" "$BATS_TEST_TMPDIR/cold"
+    grep -Fxq "com.example.beta" "$BATS_TEST_TMPDIR/cold"
+    cmp "$BATS_TEST_TMPDIR/cold" "$BATS_TEST_TMPDIR/warm"
+}
+
+@test "installed app bundle scan batches Info.plist reads and preserves fail-closed fallback" {
+    rm -rf "${HOME:?}/Applications" "${HOME:?}/.cache/mole"
+    mkdir -p "$HOME/Applications/Alpha.app/Contents" \
+        "$HOME/Applications/Beta.app/Contents" \
+        "$HOME/Applications/NoId.app/Contents"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.example.alpha" \
+        "$HOME/Applications/Alpha.app/Contents/Info.plist" >/dev/null
+    /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.example.beta" \
+        "$HOME/Applications/Beta.app/Contents/Info.plist" >/dev/null
+    /usr/libexec/PlistBuddy -c "Add :CFBundleName string NoId" \
+        "$HOME/Applications/NoId.app/Contents/Info.plist" >/dev/null
+
+    local installed_out="$HOME/installed_bundles.txt"
+    local batch_calls_log="$HOME/batch_calls.log"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" INSTALLED_OUT="$installed_out" BATCH_LOG="$batch_calls_log" \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+_orig_batch=$(declare -f _mole_plutil_batch_extract_cfbundle_ids)
+eval "${_orig_batch/_mole_plutil_batch_extract_cfbundle_ids ()/_mole_plutil_batch_extract_cfbundle_ids_orig ()}"
+_mole_plutil_batch_extract_cfbundle_ids() {
+    printf 'BATCH:%d\n' $(($# - 2)) >> "$BATCH_LOG"
+    _mole_plutil_batch_extract_cfbundle_ids_orig "$@"
+}
+scan_installed_apps "$INSTALLED_OUT"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -qx "com.example.alpha" "$installed_out"
+    grep -qx "com.example.beta" "$installed_out"
+    ! grep -qx "NoId" "$installed_out" || return 1
+    grep -q "^BATCH:" "$batch_calls_log"
+
+    # Corrupt plist must still fail a cold scan closed.
+    rm -rf "${HOME:?}/.cache/mole"
+    mkdir -p "$HOME/Applications/Broken.app/Contents"
+    printf 'not a valid plist' > "$HOME/Applications/Broken.app/Contents/Info.plist"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" INSTALLED_OUT="$installed_out" \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+scan_installed_apps "$INSTALLED_OUT"
+EOF
+    [ "$status" -ne 0 ]
+}
+
+@test "scan_installed_apps indexes real bundles but skips broken and cyclic app links" {
+    local fixture="$BATS_TEST_TMPDIR/home" apps="$BATS_TEST_TMPDIR/home/Applications"
+    mkdir -p "$fixture/bin" "$apps/Real.app/Contents"
+    /usr/bin/plutil -create xml1 "$apps/Real.app/Contents/Info.plist"
+    /usr/bin/plutil -insert CFBundleIdentifier -string com.example.real "$apps/Real.app/Contents/Info.plist"
+    ln -s "$fixture/Missing.app" "$apps/Broken.app"
+    ln -s Loop.app "$apps/Loop.app"
+
+    # Keep the real find predicates for the fixture and exclude host inventories.
+    cat > "$fixture/bin/find" <<'SH'
+#!/bin/sh
+[ "$1" = "$HOME/Applications" ] || exit 0
+exec /usr/bin/find "$@"
+SH
+    printf '#!/bin/sh\nexit 0\n' > "$fixture/bin/lsappinfo"
+    chmod +x "$fixture/bin/find" "$fixture/bin/lsappinfo"
+    _scan_launch_agent_claims "$fixture" PATH="$fixture/bin:$PATH"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$fixture/installed.txt")" = com.example.real ]
+}
+
+@test "a linked app protects its helper until removed (#2459)" {
+    run env HOME="$BATS_TEST_TMPDIR" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+mkdir -p "$HOME/bin" "$HOME/Applications" "$HOME/vendor/Real.app/Contents"
+cat > "$HOME/bin/find" <<'SH'
+#!/bin/sh
+[ "$1" = "$HOME/Applications" ] || exit 0
+exec /usr/bin/find "$@"
+SH
+printf '#!/bin/sh\nexit 0\n' > "$HOME/bin/lsappinfo"
+chmod +x "$HOME/bin/find" "$HOME/bin/lsappinfo"
+export PATH="$HOME/bin:$PATH"
+apps="$HOME/Applications"
+target="$HOME/vendor/Real.app"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string org.example.linked' "$target/Contents/Info.plist"
+ln -s "$target" "$apps/Linked App.app"
+ln -s missing "$apps/Dead.app"
+ln -s Loop.app "$apps/Loop.app"
+ln -s "$target/Contents/Info.plist" "$apps/File.app"
+# Exercise only the two read-only predicates, leaving the no-auth gate intact.
+eval "$(sed -n '/^    _orphan_service_label_has_installed_app() {/,/^    }$/p; /^    _live_helper_app_ruled_out() {/,/^    }$/p' "$PROJECT_ROOT/lib/clean/apps.sh")"
+declare -F _orphan_service_label_has_installed_app _live_helper_app_ruled_out >/dev/null
+bundle_has_installed_app() { return 1; }
+mole_spotlight_answers_bundle_queries() { return 0; }
+service_cleanup_deadline=$((SECONDS + 60))
+helper=org.example.linked.helper
+cache="$HOME/.cache/mole/installed_apps_cache"
+for phase in fresh legacy denied removed; do
+    case "$phase" in
+        legacy) printf '%s\n' org.example.other '# mole-installed-apps-cache:v3:complete' > "$cache" ;;
+        denied)
+            mv "$cache" "$HOME/expired"
+            STAT_BSD=/usr/bin/false
+            ;;
+        removed)
+            [[ ! -e "$cache" ]] || exit 1
+            STAT_BSD=/usr/bin/stat
+            mv "$apps/Linked App.app" "$HOME/detached"
+            ;;
+    esac
+    orphan_app_index_state=""
+    rc=0
+    _live_helper_app_ruled_out "$helper" || rc=$?
+    echo "$phase:${orphan_app_index_state}:$rc"
+    if [[ "$phase" == denied ]]; then
+        [[ "$orphan_app_index_state" == unavailable && $rc -eq 1 ]] || exit 1
+        continue
+    fi
+    [[ "$orphan_app_index_state" == ready ]] || exit 1
+    if [[ "$phase" == removed ]]; then
+        [[ $rc -eq 0 ]] || exit 1
+    else
+        [[ $rc -eq 1 ]] || exit 1
+        grep -Fxq org.example.linked "$orphan_app_index"
+    fi
+done
+EOF
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"fresh:ready:1"* ]] || return 1
+    [[ "$output" == *"legacy:ready:1"* ]] || return 1
+    [[ "$output" == *"denied:unavailable:1"* ]] || return 1
+    [[ "$output" == *"removed:ready:0"* ]]
+}
+
+@test "installed application inventory rejects a truncated path and an exhausted worker budget" {
+    run env HOME="$BATS_TEST_TMPDIR" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/apps.sh"
+mkdir -p "$HOME/bin" "$HOME/Applications"
+printf '#!/bin/sh\nexit 0\n' > "$HOME/bin/lsappinfo"
+cat > "$HOME/bin/find" <<'SH'
+#!/bin/sh
+[ "$1" = "$HOME/Applications" ] || exit 0
+if [ "$MODE" = truncated ]; then
+    printf '%s' "$HOME/Applications/Incomplete.app"
+else
+    printf '%s\0' "$HOME/Applications/Linked.app"
+fi
+SH
+chmod +x "$HOME/bin/find" "$HOME/bin/lsappinfo"
+export PATH="$HOME/bin:$PATH"
+ln -s missing "$HOME/Applications/Linked.app"
+for MODE in truncated expired; do
+    export MODE
+    if [[ "$MODE" == expired ]]; then
+        _mole_timeout_with_deadline() { return 124; }
+    fi
+    if scan_installed_apps "$HOME/list"; then exit 1; fi
+    [[ ! -e "$HOME/.cache/mole/installed_apps_cache" ]] || exit 1
+done
+EOF
+    [ "$status" -eq 0 ]
 }

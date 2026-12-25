@@ -641,6 +641,144 @@ EOF
     [[ "$output" != *"Postman Agent.app"* ]]
 }
 
+@test "match_apps_by_name takes the one app a path names among same-named apps" {
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+selected_apps=()
+apps_data=(
+	"1000|/Applications/Pages Creator Studio.app|Pages|com.apple.Pages|600 MB|1000000|614400"
+	"1001|/Applications/Pages.app|Pages|com.apple.iWork.Pages|460 MB|1000001|471040"
+)
+mole_terminal_safe_text() { printf '%s' "$1"; }
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name "Pages"
+echo "by_name=${#selected_apps[@]}"
+match_apps_by_name "/Applications/Pages.app"
+echo "by_path=${#selected_apps[@]}|${selected_apps[0]-}"
+match_apps_by_name "/Applications/Pages.app/"
+echo "trailing_slash=${#selected_apps[@]}|${selected_apps[0]-}"
+match_apps_by_name "/Applications/Pages.app" "/Applications/Pages.app"
+echo "repeated=${#selected_apps[@]}"
+EOF
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"by_name=0"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"or pass one of these paths"* ]] || return 1
+    [[ "$output" == *"by_path=1|1001|/Applications/Pages.app|"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"trailing_slash=1|1001|/Applications/Pages.app|"* ]] || return 1
+    [[ "$output" == *"repeated=1"* ]]
+}
+
+@test "match_apps_by_name never takes a path query as a name or substring" {
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+selected_apps=()
+apps_data=(
+	"1000|/Applications/Pages.app|Pages|com.apple.iWork.Pages|460 MB|1000000|471040"
+	"1001|/Applications/AC-DC Live.app|AC/DC Live|com.example.acdc|10 MB|1000001|10240"
+)
+mole_terminal_safe_text() { printf '%s' "$1"; }
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name "/Applications/Page"
+echo "prefix=${#selected_apps[@]}"
+match_apps_by_name "/Pages"
+echo "slash_name=${#selected_apps[@]}"
+match_apps_by_name "AC/DC"
+echo "name_with_slash=${#selected_apps[@]}|${selected_apps[0]-}"
+EOF
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"prefix=0"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"No installed application at '/Applications/Page'"* ]] || return 1
+    [[ "$output" == *"slash_name=0"* ]] || return 1
+    [[ "$output" == *"name_with_slash=1|1001|"* ]]
+}
+
+@test "match_apps_by_name resolves relative, home and symlinked paths to the listed bundle" {
+    local apps_dir
+    mkdir -p "$HOME/Apps/Real Tool.app/Contents"
+    ln -s "$HOME/Apps/Real Tool.app" "$HOME/Linked Tool.app"
+    apps_dir=$(cd -P "$HOME/Apps" && pwd -P)
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" APPS_DIR="$apps_dir" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+selected_apps=()
+apps_data=(
+	"1000|$APPS_DIR/Real Tool.app|Real Tool|com.example.real|1 MB|1000000|1024"
+	"1001|/Applications/Real Tool Pro.app|Real Tool Pro|com.example.realpro|1 MB|1000001|1024"
+)
+mole_terminal_safe_text() { printf '%s' "$1"; }
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+cd "$HOME/Apps"
+match_apps_by_name "./Real Tool.app"
+echo "relative=${#selected_apps[@]}|${selected_apps[0]-}"
+cd /
+match_apps_by_name "~/Linked Tool.app"
+echo "home_symlink=${#selected_apps[@]}|${selected_apps[0]-}"
+match_apps_by_name "$HOME/Missing Tool.app"
+echo "missing=${#selected_apps[@]}"
+EOF
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"relative=1|1000|$apps_dir/Real Tool.app|"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"home_symlink=1|1000|$apps_dir/Real Tool.app|"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"missing=0"* ]]
+}
+
+@test "match_apps_by_name takes an unquoted path with spaces as one path" {
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+selected_apps=()
+apps_data=(
+	"1000|/Applications/Pages.app|Pages|com.apple.iWork.Pages|460 MB|1000000|471040"
+	"1001|/Applications/Pages Creator Studio.app|Pages|com.apple.Pages|600 MB|1000001|614400"
+	"1002|/Applications/Creator Tools.app|Creator Tools|com.example.creator|5 MB|1000002|5120"
+)
+mole_terminal_safe_text() { printf '%s' "$1"; }
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name "/Applications/Pages" "Creator" "Studio.app"
+echo "count=${#selected_apps[@]}|${selected_apps[0]-}"
+EOF
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"count=1|1001|/Applications/Pages Creator Studio.app|"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" != *"Creator Tools"* ]]
+}
+
+@test "match_apps_by_name does not match trailing words of an unquoted missing path (#2581)" {
+    run /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+selected_apps=()
+apps_data=(
+	"1000|/Applications/Pages.app|Pages|com.apple.iWork.Pages|460 MB|1000000|471040"
+	"1001|/Applications/Pages Creator Studio.app|Pages|com.apple.Pages|600 MB|1000001|614400"
+	"1002|/Applications/Creator Tools.app|Creator Tools|com.example.creator|5 MB|1000002|5120"
+)
+mole_terminal_safe_text() { printf '%s' "$1"; }
+source "$PROJECT_ROOT/tests/test_match_apps_helper.sh"
+match_apps_by_name "/Applications/Page" "Creator" "Studio.app"
+echo "missing_abs=${#selected_apps[@]}"
+match_apps_by_name "~/Missing" "Creator" "Tool.app"
+echo "missing_home=${#selected_apps[@]}"
+match_apps_by_name "/Applications/Pages.app" "Creator Tools"
+echo "mixed_valid=${#selected_apps[@]}|${selected_apps[0]-}::${selected_apps[1]-}"
+match_apps_by_name "/Applications/Missing.app/" "Creator Tools"
+echo "mixed_missing=${#selected_apps[@]}|${selected_apps[0]-}"
+match_apps_by_name "/Applications/Page" "/Applications/Pages.app"
+echo "two_paths=${#selected_apps[@]}|${selected_apps[0]-}"
+EOF
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"No installed application at '/Applications/Page Creator Studio.app'"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"missing_abs=0"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"No installed application at '~/Missing Creator Tool.app'"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"missing_home=0"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"mixed_valid=2|1000|/Applications/Pages.app|"*"::1002|/Applications/Creator Tools.app|"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"No installed application at '/Applications/Missing.app/'"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"mixed_missing=1|1002|/Applications/Creator Tools.app|"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"No installed application at '/Applications/Page'"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"two_paths=1|1000|/Applications/Pages.app|"* ]]
+}
+
 @test "match_apps_by_name selects none of several apps a joined multi-word name fits" {
     run /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1842,8 +1980,7 @@ batch_uninstall_applications() {
     rmdir "$HOME/Applications/FirstApp.app"
     fingerprint_state="after"
 }
-uninstall_normalize_size_display() { printf '%s\n' "$1"; }
-uninstall_normalize_last_used_display() { printf '%s\n' "$1"; }
+uninstall_app_is_steam_launcher() { return 1; }
 scan_applications() {
     local scan_count
     scan_count=$(cat "$scan_state_file")
@@ -1910,8 +2047,7 @@ select_apps_for_uninstall() {
 }
 batch_uninstall_applications() { :; }
 uninstall_app_inventory_fingerprint() { printf 'stable\n'; }
-uninstall_normalize_size_display() { printf '%s\n' "$1"; }
-uninstall_normalize_last_used_display() { printf '%s\n' "$1"; }
+uninstall_app_is_steam_launcher() { return 1; }
 get_display_width() { printf '%s\n' "${#1}"; }
 truncate_by_display_width() { printf '%s\n' "$1"; }
 mole_tty_is_foreground() { return 0; }
@@ -2430,7 +2566,7 @@ load_applications() {
 is_homebrew_available() { return 1; }
 get_brew_cask_name() { return 1; }
 # Stubbed so the size column never probes a real /Applications bundle.
-uninstall_normalize_size_display() { local s="${1:-}"; [[ -z "$s" || "$s" == "0" || "$s" == "Unknown" ]] && echo "N/A" || echo "$s"; }
+uninstall_app_is_steam_launcher() { return 1; }
 
 # Force text mode by simulating a TTY for stdout via /dev/tty redirect not
 # available in bats; instead pipe through a wrapper that fakes -t 1. Simplest:
@@ -2478,7 +2614,7 @@ load_applications() {
 }
 is_homebrew_available() { return 1; }
 get_brew_cask_name() { return 1; }
-uninstall_normalize_size_display() { echo "$1"; }
+uninstall_app_is_steam_launcher() { return 1; }
 main --list
 DRIVER
 
@@ -2536,7 +2672,7 @@ load_applications() {
 is_homebrew_available() { return 1; }
 get_brew_cask_name() { return 1; }
 # Stubbed so the size column never probes a real /Applications bundle.
-uninstall_normalize_size_display() { local s="${1:-}"; [[ -z "$s" || "$s" == "0" || "$s" == "Unknown" ]] && echo "N/A" || echo "$s"; }
+uninstall_app_is_steam_launcher() { return 1; }
 
 main --list
 INNER
@@ -2550,6 +2686,239 @@ INNER
     if command -v python3 > /dev/null; then
         printf '%s\n' "$output" | python3 -c 'import sys, json; d=json.load(sys.stdin); assert isinstance(d, list) and len(d)==1 and d[0]["name"]=="Slack"'
     fi
+}
+
+@test "uninstall --list JSON preserves control bytes in discovered app paths" {
+    command -v python3 > /dev/null || skip "python3 required for strict JSON decoding"
+    local name app
+    name=$'Probe\t\f\b\001\037"\\文.app'
+    app="$HOME/Applications/$name"
+    mkdir -p "$app/Contents"
+    cat > "$app/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.mole.audit</string>
+<key>CFBundleName</key><string>Audit Probe</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+
+    run env PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 \
+        MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC=0 \
+        MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC=0 /bin/bash --noprofile --norc << 'INNER'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+uninstall_print_app_search_dirs() { printf '%s\n' "$HOME/Applications"; }
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
+is_homebrew_available() { return 1; }
+main --list
+INNER
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    printf '%s\n' "$output" | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+assert len(rows) == 1, rows
+row = rows[0]
+assert row["path"] == sys.argv[1], row
+assert row["bundle_id"] == "com.example.mole.audit", row
+assert row["source"] == "App", row
+' "$app"
+}
+
+
+@test "uninstall inventory leaves out paths its row format cannot carry, cold and warm" {
+    local apps_root="$HOME/Applications"
+    local elsewhere="$HOME/Elsewhere"
+    local app n=0
+    # A real folder named like the prefix a pipe truncates the path to, so the
+    # broken row would pass a plain existence check.
+    mkdir -p "$apps_root/Group" "$elsewhere/Pkg"
+    for app in \
+        "$apps_root/Plain.app" \
+        "$apps_root/Foo.app" \
+        "$apps_root/Foo.app|X.app" \
+        "$apps_root/Group|One/Real.app" \
+        "$apps_root/Pipe|Probe.app" \
+        "$apps_root/New"$'\n'"Line.app" \
+        "$elsewhere/Pkg|Odd.app"; do
+        n=$((n + 1))
+        mkdir -p "$app/Contents"
+        cat > "$app/Contents/Info.plist" << PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.mole.pipepath$n</string>
+<key>CFBundleName</key><string>Fixture$n</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+    done
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" APPS_ROOT="$apps_root" ELSEWHERE="$elsewhere" \
+        MOLE_TEST_NO_AUTH=1 MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC=0 \
+        MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC=0 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+defaults() { return 1; }
+source "$PROJECT_ROOT/bin/uninstall.sh"
+trap - EXIT INT TERM
+
+uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
+pkg_receipt_nonstandard_app_paths() { printf '%s\n' "$ELSEWHERE/Pkg|Odd.app"; }
+start_uninstall_metadata_refresh() { :; }
+is_homebrew_available() { return 1; }
+
+# What the app menu would offer: one listed path per row, relative to HOME.
+menu_paths() {
+    local apps_file row row_path
+    apps_file=$(scan_applications)
+    load_applications "$apps_file"
+    for row in "${apps_data[@]}"; do
+        IFS='|' read -r _ row_path _ <<< "$row"
+        printf '%s\n' "${row_path#"$HOME"/}"
+    done | LC_ALL=C sort
+}
+
+# The guard as it was before this fix: every path passes.
+guard_body=$(declare -f uninstall_app_path_is_listable)
+uninstall_app_path_is_listable() { return 0; }
+before=$(menu_paths)
+eval "$guard_body"
+rm -rf "$HOME/.cache/mole"
+
+cold=$(menu_paths)
+warm=$(menu_paths)
+expected=$'Applications/Foo.app\nApplications/Plain.app'
+
+printf 'BEFORE:\n%s\nCOLD:\n%s\nWARM:\n%s\n' "$before" "$cold" "$warm"
+
+# Before: the pipe in a parent folder lists the real folder `Group` as an app,
+# and the pkg-receipt path lists the real folder `Pkg`.
+printf '%s\n' "$before" | grep -Fxq 'Applications/Group' || { echo "fixture no longer reproduces the Group row" >&2; exit 1; }
+printf '%s\n' "$before" | grep -Fxq 'Elsewhere/Pkg' || { echo "fixture no longer reproduces the Pkg row" >&2; exit 1; }
+
+# After: only the two real apps are offered, cold and warm, in the same order.
+[[ "$cold" == "$expected" ]] || { echo "cold menu rows wrong" >&2; exit 1; }
+[[ "$warm" == "$expected" ]] || { echo "warm menu rows wrong" >&2; exit 1; }
+
+# By name: a pipe path's pieces name nothing, and the same-name app stays exact.
+# The menu helper ran in a subshell, so load the rows into this shell first.
+load_applications "$(scan_applications)"
+for name in "One/Real" "Group" "Pkg" "Odd" "Probe" "Line"; do
+    selected_apps=()
+    match_apps_by_name "$name" > /dev/null 2>&1 || true
+    [[ ${#selected_apps[@]} -eq 0 ]] || { echo "name '$name' selected ${selected_apps[*]}" >&2; exit 1; }
+done
+selected_apps=()
+match_apps_by_name "Foo" > /dev/null 2>&1 || true
+[[ ${#selected_apps[@]} -eq 1 ]] || { echo "Foo selected ${#selected_apps[@]} apps" >&2; exit 1; }
+IFS='|' read -r _ selected_path _ <<< "${selected_apps[0]}"
+[[ "$selected_path" == "$APPS_ROOT/Foo.app" ]] || { echo "Foo selected $selected_path" >&2; exit 1; }
+
+# The folders the pipes truncate to are untouched.
+[[ -d "$APPS_ROOT/Group" && -d "$ELSEWHERE/Pkg" ]] || exit 1
+
+# The guard itself, including a path that reaches it whole with a newline.
+must_list() { uninstall_app_path_is_listable "$1" || { echo "guard refused '$1'" >&2; exit 1; }; }
+must_skip() { if uninstall_app_path_is_listable "$1"; then echo "guard accepted '$1'" >&2; exit 1; fi; }
+must_list "/Applications/Plain.app"
+must_list "/Applications/Plain.APP"
+must_list $'/Applications/Caf\303\251\tTab.app'
+must_skip "/Applications/Pipe|Probe.app"
+must_skip $'/Applications/New\nLine.app'
+must_skip "/Applications/Group"
+must_skip "Plain.app"
+EOF
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+}
+
+@test "uninstall inventory ignores the folder a newline truncates to when per-path stat runs" {
+    local apps_root="$HOME/Applications" n=0
+    mkdir -p "$apps_root/Group" "$apps_root/Group"$'\n'"/Real.app/Contents" "$apps_root/Plain.app/Contents" "$HOME/bin"
+    local plist
+    for plist in "$apps_root/Group"$'\n'"/Real.app/Contents/Info.plist" "$apps_root/Plain.app/Contents/Info.plist"; do
+        n=$((n + 1))
+        cat > "$plist" << PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.mole.nl$n</string>
+<key>CFBundleName</key><string>Fixture$n</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+    done
+    # Fail the batched "%m%t%N" call so the walk takes its per-path fallback, which
+    # prints a newline path as two lines and has no .app filter of its own.
+    cat > "$HOME/bin/stat" << 'SH'
+#!/bin/bash
+for a in "$@"; do [[ "$a" == "%m%t%N" ]] && exit 1; done
+exec /usr/bin/stat "$@"
+SH
+    chmod +x "$HOME/bin/stat"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 \
+        MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC=0 \
+        MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC=0 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+trap - EXIT INT TERM
+STAT_BSD="$HOME/bin/stat"
+uninstall_print_app_search_dirs() { printf '%s\n' "$HOME/Applications"; }
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
+is_homebrew_available() { return 1; }
+load_applications "$(scan_applications)"
+for row in "${apps_data[@]}"; do
+    IFS='|' read -r _ row_path _ <<< "$row"
+    printf '%s\n' "${row_path#"$HOME"/}"
+done | LC_ALL=C sort
+EOF
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    [ "$output" = "Applications/Plain.app" ] || { printf '%s\n' "$output"; return 1; }
+}
+
+@test "uninstall --list JSON leaves out paths its row format cannot carry and keeps their neighbours" {
+    command -v python3 > /dev/null || skip "python3 required for strict JSON decoding"
+    local apps_root="$HOME/Applications"
+    local app n=0
+    mkdir -p "$apps_root/Group"
+    for app in \
+        "$apps_root/Plain.app" \
+        "$apps_root/Group|One/Real.app" \
+        "$apps_root/Pipe|Probe.app"; do
+        n=$((n + 1))
+        mkdir -p "$app/Contents"
+        cat > "$app/Contents/Info.plist" << PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.mole.pipelist$n</string>
+<key>CFBundleName</key><string>Fixture$n</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+    done
+
+    local pass
+    for pass in cold warm; do
+        run env PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 \
+            MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC=0 \
+            MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC=0 /bin/bash --noprofile --norc << 'INNER'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+uninstall_print_app_search_dirs() { printf '%s\n' "$HOME/Applications"; }
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
+is_homebrew_available() { return 1; }
+main --list
+INNER
+        [ "$status" -eq 0 ] || { printf '%s %s\n' "$pass" "$output"; return 1; }
+        printf '%s\n' "$output" | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+paths = [r["path"] for r in rows]
+assert paths == [sys.argv[1] + "/Plain.app"], paths
+' "$apps_root" || { printf '%s pass: %s\n' "$pass" "$output"; return 1; }
+    done
 }
 
 @test "uninstall --list with empty scan returns empty JSON array" {
@@ -2576,7 +2945,7 @@ load_applications() {
 is_homebrew_available() { return 1; }
 get_brew_cask_name() { return 1; }
 # Stubbed so the size column never probes a real /Applications bundle.
-uninstall_normalize_size_display() { local s="${1:-}"; [[ -z "$s" || "$s" == "0" || "$s" == "Unknown" ]] && echo "N/A" || echo "$s"; }
+uninstall_app_is_steam_launcher() { return 1; }
 
 main --list
 INNER
@@ -2615,7 +2984,7 @@ is_homebrew_available() { return 0; }
 get_brew_cask_name() { printf '%s' "visual-studio-code"; return 0; }
 # Keep the listing snapshot off the real Caskroom and PATH brew.
 _mole_brew_prepare_batch_inventory() { :; }
-uninstall_normalize_size_display() { local s="${1:-}"; [[ -z "$s" || "$s" == "0" || "$s" == "Unknown" ]] && echo "N/A" || echo "$s"; }
+uninstall_app_is_steam_launcher() { return 1; }
 
 main --list
 INNER
@@ -2650,7 +3019,7 @@ load_applications() {
         apps_data+=("$epoch|$app_path|$app_name|$bundle_id|$size|$last_used|${size_kb:-0}")
     done < "$1"
 }
-uninstall_normalize_size_display() { echo "$1"; }
+uninstall_app_is_steam_launcher() { return 1; }
 mkdir -p "$HOME/Caskroom/bee/1.0/Bee.app"
 _mole_brew_caskroom_roots() {
     echo room >> "$HOME/room-scans"
@@ -4649,4 +5018,28 @@ INNER
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"dry_run=1 delete_mode=trash data=own debug=0"* ]] || return 1
     [[ "$output" == *$'name=<--list>\nname=<--help>\nname=<--permanent>\nname=<--with-data>\nname=<--debug>\nname=<Two words>\nname=<-->'* ]]
+}
+
+@test "selected summary formats sizes once per row in the caller and preserves the selection" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+trap - EXIT INT TERM
+tput() { echo 96; }
+uninstall_app_is_steam_launcher() {
+    printf '%s:%s\n' "$BASH_SUBSHELL" "${1##*/}" >> "$HOME/probes"
+    [[ "$1" == */Game.app ]]
+}
+selected_apps=(
+    "1|$HOME/Tools.app|工具|org.test.tools|Unknown|Never|0"
+    "2|$HOME/Game.app|Écran|org.test.game|1MB|2 days ago|1024"
+)
+before=$(declare -p selected_apps)
+_uninstall_print_selected_summary "Selected" > "$HOME/rows"
+[[ "$(declare -p selected_apps)" == "$before" ]] || exit 1
+grep -Eq '工具 +N/A +[|] +Last: Unknown$' "$HOME/rows" || exit 1
+grep -Eq 'Écran +N/A \(Steam-managed\) +[|] +Last: 2d ago$' "$HOME/rows" || exit 1
+diff -u <(printf '0:Tools.app\n0:Game.app\n') "$HOME/probes"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }

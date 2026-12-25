@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -234,7 +235,7 @@ func (m *model) applyLiveChildSize(entry dirEntry, complete bool, result scanRes
 	if complete && (len(result.Entries) > 0 || len(result.LargeFiles) > 0 || result.TotalSize > 0 || result.TotalFiles > 0) {
 		childResult := result
 		childResult.Entries = filterNonEmptyEntries(result.Entries)
-		m.cache[entry.Path] = historyEntryFromScanResult(entry.Path, childResult, m.cache[entry.Path], true)
+		m.putCache(entry.Path, historyEntryFromScanResult(entry.Path, childResult, m.cache[entry.Path], true))
 	}
 	// Account for every result immediately; reorder and rebuild filtered rows
 	// once per existing display tick, rather than once per child event.
@@ -322,7 +323,7 @@ func (m *model) finishLiveScan(result scanResult) {
 		m.selectEntryPath(selectedPath)
 	}
 	cached := historyEntryFromScanResult(m.path, result, m.cache[m.path], false)
-	m.cache[m.path] = cached
+	m.putCache(m.path, cached)
 	// The view mutates its backing arrays when rows are removed. The writer
 	// shares the immutable history snapshot instead of racing those changes.
 	result.Entries = cached.Entries
@@ -369,6 +370,40 @@ func (m model) selectedEntryPath() string {
 		return ""
 	}
 	return m.entries[m.selected].Path
+}
+
+// Only visible rows count, as for Delete: a selection the user cannot see
+// must not reach the clipboard.
+func (m model) copyTargets() []string {
+	var paths []string
+	if m.showLargeFiles {
+		for _, file := range m.largeFiles {
+			if m.largeMultiSelected[file.Path] {
+				paths = append(paths, file.Path)
+			}
+		}
+		if len(paths) == 0 && m.largeSelected >= 0 && m.largeSelected < len(m.largeFiles) {
+			paths = append(paths, m.largeFiles[m.largeSelected].Path)
+		}
+		return paths
+	}
+	for _, entry := range m.entries {
+		if m.multiSelected[entry.Path] {
+			paths = append(paths, entry.Path)
+		}
+	}
+	if len(paths) == 0 {
+		if path := m.selectedEntryPath(); path != "" {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+func copyPathsCmd(seq uint64, paths []string) tea.Cmd {
+	return func() tea.Msg {
+		return clipboardResultMsg{seq: seq, paths: paths, err: copyToClipboard(strings.Join(paths, "\n"))}
+	}
 }
 
 func (m *model) selectEntryPath(path string) {
@@ -428,6 +463,32 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendLargeFilterText(msg.Content)
 		case m.entryFiltering:
 			m.appendEntryFilterText(msg.Content)
+		}
+		return m, nil
+	case clipboardResultMsg:
+		// A delete prompt or progress line owns the status while it is shown.
+		if m.deleting || m.deleteConfirm {
+			return m, nil
+		}
+		// A key came before pbcopy returned. The listing can be a different
+		// one now, and a confirmation there would describe the wrong rows.
+		if msg.seq != m.copySeq {
+			return m, nil
+		}
+		// Only the overview draws the status line, so the footer hint also
+		// confirms the copy. It takes no extra row at any terminal width.
+		switch {
+		case msg.err != nil:
+			m.status = fmt.Sprintf("Copy failed: %v", msg.err)
+			m.copyNotice = "Copy failed"
+		case len(msg.paths) == 1:
+			m.status = fmt.Sprintf("Copied path of %s", filepath.Base(msg.paths[0]))
+			m.copyNotice = "Copied"
+		default:
+			m.status = fmt.Sprintf("Copied %d paths", len(msg.paths))
+			// The Del hint already shows the count, and a count here can
+			// push the footer past 80 columns.
+			m.copyNotice = "Copied"
 		}
 		return m, nil
 	case tea.WindowSizeMsg:
@@ -559,7 +620,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyEntryFilter()
 		m.applyLargeFilter()
 		m.selectEntryPath(selectedPath)
-		m.cache[m.path] = historyEntryFromScanResult(m.path, result, m.cache[m.path], msg.stale)
+		m.putCache(m.path, historyEntryFromScanResult(m.path, result, m.cache[m.path], msg.stale))
 		if !msg.stale && result.canPopulateOverviewSize(m.path) {
 			if m.overviewSizeCache == nil {
 				m.overviewSizeCache = make(map[string]int64)
@@ -739,6 +800,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// The copy confirmation describes the last key only, and a copy that is
+	// still in progress must not confirm after a later key.
+	m.copyNotice = ""
+	m.copySeq++
 	key := msg.String()
 	// Enhanced keyboards can attach printable text to a modified key.
 	// A shortcut still needs to match the actual modifiers.
@@ -1061,6 +1126,10 @@ func (m model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}(selected.Path)
 				m.status = fmt.Sprintf("Opening %s...", selected.Name)
 			}
+		}
+	case "c", "C":
+		if paths := m.copyTargets(); len(paths) > 0 {
+			return m, copyPathsCmd(m.copySeq, paths)
 		}
 	case "f", "F":
 		// Reveal in Finder (multi-select aware).
@@ -1543,7 +1612,7 @@ func (m model) enterSelectedDir() (tea.Model, tea.Cmd) {
 			m.largeFilesAll, m.largeFiles = nil, nil
 			m.totalSize, m.totalFiles = 0, 0
 		}
-		if cached, ok := m.cache[m.path]; ok {
+		if cached, ok := m.getCache(m.path); ok {
 			m.entriesAll = slices.Clone(cached.Entries)
 			m.entries = m.entriesAll
 			m.largeFilesAll = slices.Clone(cached.LargeFiles)

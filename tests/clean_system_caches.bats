@@ -590,6 +590,7 @@ find_stub="$HOME/find-stub.sh"
     printf 'exec %q "$@"\n' "$real_find"
 } > "$find_stub"
 chmod +x "$find_stub"
+debug_log() { printf 'DEBUG:%s\n' "$*"; }
 FIND_BSD="$find_stub"
 clean_project_caches
 EOF
@@ -602,7 +603,7 @@ EOF
     # The readable projects root keeps its normal depth-nine scan.
     grep -q -- "$HOME/Projects.*-maxdepth 9" "$HOME/find-calls" || { cat "$HOME/find-calls"; return 1; }
     # Coverage loss is still reported once as a skipped root.
-    [[ "$output" == *"skipped 1 slow/incomplete root scan"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"DEBUG:Project caches · skipped 1 slow/incomplete root scan"* ]] || { printf '%s\n' "$output"; return 1; }
 
     rm -rf "$HOME/.config/mole" "$HOME/Library/CloudStorage" "$HOME/Projects" "$HOME/find-calls" "$HOME/find-stub.sh"
 }
@@ -1698,6 +1699,140 @@ EOF
     [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
 }
 
+@test "clean_project_caches keeps a cache whitelisted by a bracket entry spelled with another root case" {
+    # A bracket entry written with Mole's spelling of a default root
+    # (~/Code/[a]pp/build, ~/C*/app/[b]uild) must keep the cache now that the
+    # scan reports the root with its on-disk case (~/code).
+    local fixture_home
+    fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/bracket-root"
+    mkdir -p "$fixture_home/code/app/.dart_tool" "$fixture_home/code/app/build/outputs" \
+        "$fixture_home/.config/mole"
+    if [[ ! -d "$fixture_home/Code" ]]; then
+        skip "volume is case-sensitive"
+    fi
+    touch "$fixture_home/code/app/pubspec.yaml" "$fixture_home/code/app/.dart_tool/package_config.json"
+    echo "keep me" > "$fixture_home/code/app/build/outputs/app.apk"
+    mkdir -p "$fixture_home/code/tool/.dart_tool" "$fixture_home/code/tool/build/outputs"
+    touch "$fixture_home/code/tool/pubspec.yaml" "$fixture_home/code/tool/.dart_tool/package_config.json"
+    echo "keep me" > "$fixture_home/code/tool/build/outputs/tool.apk"
+    printf '%s\n' "$fixture_home/Code/[a]pp/build" "$fixture_home/C*/tool/[b]uild" \
+        > "$fixture_home/.config/mole/whitelist"
+
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+MOLE_DRY_RUN=0
+MOLE_CURRENT_COMMAND=clean
+clean_project_caches
+# The scan reached the projects: their .dart_tool went.
+[[ ! -e "$HOME/code/app/.dart_tool" ]] || { echo "SCAN_MISSED"; exit 1; }
+[[ ! -e "$HOME/code/tool/.dart_tool" ]] || { echo "SCAN_MISSED_TOOL"; exit 1; }
+[[ -f "$HOME/code/app/build/outputs/app.apk" ]] || { echo "LOST_WHITELISTED_BUILD"; exit 1; }
+[[ -f "$HOME/code/tool/build/outputs/tool.apk" ]] || { echo "LOST_WILDCARD_ROOT_BUILD"; exit 1; }
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+}
+
+@test "clean_project_caches prints one Flutter and one Next.js row per repository" {
+    # A checkout with many packages printed two unnamed rows for each of them
+    # (#2506). shop-admin sorts between shop and shop/packages, and HOME is a
+    # dotfiles repository that must not swallow the projects below it.
+    local fixture_home
+    fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/rows"
+    local code="$fixture_home/Code" package
+    mkdir -p "$fixture_home/.config/mole"
+    for package in shop shop/packages/app shop/packages/ui shop-admin notes; do
+        mkdir -p "$code/$package/.dart_tool" "$code/$package/build"
+        touch "$code/$package/pubspec.yaml"
+        printf 'cache\n' > "$code/$package/.dart_tool/package_config.json"
+        printf 'cache\n' > "$code/$package/build/out.bin"
+    done
+    for package in shop/web shop/docs site; do
+        mkdir -p "$code/$package/.next/cache/webpack"
+        touch "$code/$package/package.json"
+        printf 'cache\n' > "$code/$package/.next/cache/webpack/0.pack"
+    done
+    git init -q "$fixture_home"
+    git init -q "$code/shop"
+    git init -q "$code/shop-admin"
+
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 NO_COLOR=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=true
+record_dry_run_cleanup_target() { printf '%s\n' "$1" >> "$HOME/preview"; }
+clean_project_caches > "$HOME/out"
+sed -E $'s/\x1b\\[[0-9;]*m//g' "$HOME/out" | grep "build cache" | sed -E 's/^[^A-Z]*//; s/, [0-9.]+[KMG]?B dry$//; s/ · [0-9.]+[KMG]?B dry$//' | LC_ALL=C sort > "$HOME/rows"
+diff "$HOME/rows" - <<'ROWS' || exit 11
+Flutter build cache · notes · 2 items
+Flutter build cache · shop · 6 items
+Flutter build cache · shop-admin · 2 items
+Next.js build cache · shop · 2 items
+Next.js build cache · site
+ROWS
+# Every path is still previewed on its own.
+[[ "$(LC_ALL=C sort -u "$HOME/preview" | grep -c .)" -eq 13 ]] || exit 12
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+}
+
+@test "clean_project_caches ignores a dotfiles repository when HOME ends with a slash" {
+    local fixture_home
+    fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/slash-home"
+    mkdir -p "$fixture_home/.config/mole" "$fixture_home/Code/notes/.dart_tool" "$fixture_home/Code/weather/.dart_tool"
+    touch "$fixture_home/Code/notes/pubspec.yaml" "$fixture_home/Code/weather/pubspec.yaml"
+    git init -q "$fixture_home"
+
+    run env HOME="$fixture_home/" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/caches.sh"
+safe_clean() { :; }
+safe_clean_guarded() { printf 'ROW=%s\n' "${*: -1}"; }
+clean_project_caches
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+    [[ "$output" == *"ROW=Flutter build cache · notes"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"ROW=Flutter build cache · weather"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_project_caches keeps a refused package and still cleans the rest of its repository" {
+    local fixture_home
+    fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/row-refusals"
+    local shop="$fixture_home/Code/shop" package
+    mkdir -p "$fixture_home/.config/mole"
+    for package in a-listed b-tracked c-nested d-clean; do
+        mkdir -p "$shop/$package/.dart_tool" "$shop/$package/build"
+        touch "$shop/$package/pubspec.yaml"
+        printf 'cache\n' > "$shop/$package/.dart_tool/package_config.json"
+        printf 'cache\n' > "$shop/$package/build/out.bin"
+    done
+    git init -q "$shop"
+    git -C "$shop" add -f b-tracked/build/out.bin
+    git init -q "$shop/c-nested/build/plugin"
+    printf '%s\n' "$shop/a-listed/build" > "$fixture_home/.config/mole/whitelist"
+
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+MOLE_DRY_RUN=0
+MOLE_CURRENT_COMMAND=clean
+clean_project_caches
+shop="$HOME/Code/shop"
+[[ -f "$shop/a-listed/build/out.bin" ]] || exit 11
+[[ -f "$shop/b-tracked/build/out.bin" ]] || exit 12
+[[ -d "$shop/c-nested/build/plugin/.git" ]] || exit 13
+[[ ! -e "$shop/d-clean/build" ]] || exit 14
+for package in a-listed b-tracked c-nested d-clean; do
+    [[ ! -e "$shop/$package/.dart_tool" ]] || exit 15
+done
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+    [[ "$output" == *"Flutter build cache · shop"*"5 items"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_project_caches scans configured roots instead of HOME" {
     local fixture_home
     fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/configured-roots"
@@ -1727,7 +1862,7 @@ safe_clean_guarded() { shift; safe_clean "$@"; }
 clean_project_caches
 EOF
     [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
-    [[ "$output" == *"Next.js build cache|$cache_file"* ]] || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"Next.js build cache · app|$cache_file"* ]] || { printf '%s\n' "$output"; return 1; }
     grep -Fq -- "-P $root " "$find_log"
     run grep -Fq -- "-P $fixture_home " "$find_log"
     [ "$status" -eq 1 ]
@@ -1747,7 +1882,7 @@ safe_clean_guarded() { shift; safe_clean "$@"; }
 clean_project_caches
 EOF
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Next.js build cache|$HOME/go/src/demo/.next/cache/test.cache"* ]] || return 1
+    [[ "$output" == *"Next.js build cache · demo|$HOME/go/src/demo/.next/cache/test.cache"* ]] || return 1
 
     rm -rf "$HOME/go"
 }
@@ -1766,7 +1901,7 @@ safe_clean_guarded() { shift; safe_clean "$@"; }
 clean_project_caches
 EOF
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Next.js build cache|$HOME/go/src/github.com/example/demo/.next/cache/test.cache"* ]] || return 1
+    [[ "$output" == *"Next.js build cache · demo|$HOME/go/src/github.com/example/demo/.next/cache/test.cache"* ]] || return 1
 
 	rm -rf "$HOME/go"
 }
@@ -1869,6 +2004,52 @@ EOF
     [[ "$output" == *"COUNT=1"* ]]
 }
 
+@test "discover_project_cache_roots reports a default root with its on-disk letter case" {
+    # The default roots list ~/Code. On a case-insensitive volume an on-disk
+    # ~/code answers to it, and every cleaned path, the dry-run list and the
+    # operations log used to read ~/Code/... for a folder the disk names ~/code.
+    local fixture_home
+    fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/root-case"
+    mkdir -p "$fixture_home/code/app/.dart_tool" "$fixture_home/.config/mole"
+    touch "$fixture_home/code/app/pubspec.yaml"
+    if [[ ! -d "$fixture_home/Code" ]]; then
+        skip "volume is case-sensitive"
+    fi
+
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/caches.sh"
+discover_project_cache_roots
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+    [[ "$output" == *"$fixture_home/code"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"$fixture_home/Code"* ]] || { echo "$output"; return 1; }
+}
+
+@test "discover_project_cache_roots does not follow a linked default root to fix its case" {
+    # Only letter case is taken from the disk. A default root that is a link
+    # keeps the spelling it was reached by instead of becoming the link target.
+    local fixture_home
+    fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/root-link"
+    mkdir -p "$fixture_home/work/projects/app/.dart_tool" "$fixture_home/.config/mole"
+    touch "$fixture_home/work/projects/app/pubspec.yaml"
+    ln -s "$fixture_home/work/projects" "$fixture_home/Dev"
+    if [[ ! -d "$fixture_home/dev" ]]; then
+        skip "volume is case-sensitive"
+    fi
+
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/caches.sh"
+discover_project_cache_roots
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+    [[ "$output" == *"$fixture_home/dev"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"$fixture_home/work/projects"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_project_caches skips stalled root scans" {
     mkdir -p "$HOME/.config/mole"
     mkdir -p "$HOME/SlowProjects/app"
@@ -1901,6 +2082,7 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/caches.sh"
+debug_log() { printf 'DEBUG:%s\n' "$*"; }
 FIND_BSD=find  # route the scan through the stub
 MO_TIMEOUT_BIN=""
 MO_TIMEOUT_PERL_BIN="${MO_TIMEOUT_PERL_BIN:-$(command -v perl)}"
@@ -1915,7 +2097,7 @@ EOF
     elapsed=$(printf '%s\n' "$output" | awk -F= '/ELAPSED=/{print $2}' | tail -1)
     [[ "$elapsed" =~ ^[0-9]+$ ]] || return 1
     (( elapsed < 5 )) || return 1
-    [[ "$output" == *"Project caches · skipped 1 slow/incomplete root scan"* ]] || return 1
+    [[ "$output" == *"DEBUG:Project caches · skipped 1 slow/incomplete root scan"* ]] || return 1
 
 	rm -rf "$HOME/.config/mole" "$HOME/SlowProjects" "$fake_bin"
 }
@@ -2602,13 +2784,14 @@ BASH
     [ "$output" = "$HOME/selected root" ]
 }
 
-@test "a timed-out project cache root keeps completed sibling units and reports partial coverage" {
+@test "a timed-out project cache root keeps completed sibling units and logs partial coverage" {
     mkdir -p "$HOME/Projects/good/__pycache__" "$HOME/Projects/slow/__pycache__" "$HOME/Projects/node_modules/pkg/__pycache__"
     touch "$HOME/Projects/good/pyproject.toml" "$HOME/Projects/good/__pycache__/good.pyc"
     touch "$HOME/Projects/slow/__pycache__/slow.pyc" "$HOME/Projects/node_modules/pkg/__pycache__/ignored.pyc"
     run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'BASH'
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/caches.sh"
+debug_log() { printf 'DEBUG:%s\n' "$*"; }
 discover_project_cache_roots() { printf '%s\n' "$HOME/Projects"; }
 run_with_timeout() {
     shift
@@ -2625,7 +2808,7 @@ BASH
     [[ "$output" == *"$HOME/Projects/good/__pycache__"* ]] || return 1
     [[ "$output" != *"$HOME/Projects/slow/__pycache__"* ]] || return 1
     [[ "$output" != *"node_modules"* ]] || return 1
-    [[ "$output" == *"Project caches · partial coverage in 1 root scan"* ]]
+    [[ "$output" == *"DEBUG:Project caches · partial coverage in 1 root scan"* ]]
 }
 
 @test "a timed-out project cache root keeps timeout status when no child unit completes" {
